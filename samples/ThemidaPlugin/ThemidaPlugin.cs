@@ -36,7 +36,7 @@ public class ThemidaPlugin : IKernelFlirtPlugin
         api.Log.Info("Themida Unpacker v5.0 loaded (Magicmida engine).");
     }
 
-    public void Shutdown() { }
+    public void Shutdown() => _panel?.Detach();
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -150,6 +150,26 @@ public class ThemidaPanel : ScrollViewer
         Content = root;
         api.OnBeforeRun += OnBeforeRun;
         api.OnDebugEventFilter += OnDebugEventFilter;
+        api.OnBreakStateEntered += OnBreakStateEntered;
+    }
+
+    /// <summary>Unsubscribe from debugger events (plugin unload).</summary>
+    public void Detach()
+    {
+        _api.OnBeforeRun -= OnBeforeRun;
+        _api.OnDebugEventFilter -= OnDebugEventFilter;
+        _api.OnBreakStateEntered -= OnBreakStateEntered;
+    }
+
+    // Auto-dump requested at the OEP breakpoint — performed once the UI is in break state.
+    private volatile bool _dumpOnBreak;
+
+    private void OnBreakStateEntered()
+    {
+        if (!_dumpOnBreak) return;
+        _dumpOnBreak = false;
+        try { DumpPe(); }
+        catch (Exception ex) { _api.Log.Error($"[Dump] {ex.Message}"); }
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -175,7 +195,9 @@ public class ThemidaPanel : ScrollViewer
         { _api.Log.Error("Bad PE header."); return; }
 
         uint lfanew = BitConverter.ToUInt32(hdr, 0x3C);
-        if (lfanew + 0x18 > hdr.Length) { _api.Log.Error("Bad PE."); return; }
+        // Fields up to AddressOfEntryPoint (lfanew+0x28..0x2B) are read below
+        if ((ulong)lfanew + 0x2C > (ulong)hdr.Length) { _api.Log.Error("Bad PE."); return; }
+        _dumper = null; // new image/process — don't reuse a dumper bound to the old one
 
         ushort numSect = BitConverter.ToUInt16(hdr, (int)lfanew + 6);
         ushort optSize = BitConverter.ToUInt16(hdr, (int)lfanew + 0x14);
@@ -266,7 +288,9 @@ public class ThemidaPanel : ScrollViewer
         _tmGuard = false;
         _traceMsvcOep = false;
         _msvcOepWritten = false;
-        int tlsDirOff = _is64 ? (int)lfanew + 4 + 20 + 0x90 : (int)lfanew + 4 + 20 + 0x80; // IMAGE_DIRECTORY_ENTRY_TLS = 9
+        // IMAGE_DIRECTORY_ENTRY_TLS = 9 → DataDirectory (opt+0x70 / opt+0x60) + 9*8.
+        // (0x90/0x80 was entry 4 = SECURITY, so TLS callbacks were never counted.)
+        int tlsDirOff = _is64 ? (int)lfanew + 4 + 20 + 0x70 + 9 * 8 : (int)lfanew + 4 + 20 + 0x60 + 9 * 8;
         if (tlsDirOff + 8 <= hdr.Length)
         {
             uint tlsRva = BitConverter.ToUInt32(hdr, tlsDirOff);
@@ -305,7 +329,7 @@ public class ThemidaPanel : ScrollViewer
         _detected = true;
         _guardAddrs.Clear();
         _isVmOep = false;
-        _api.Log.Warning($"TMSect: {_tmBase} ({_tmEnd - _tmBase} bytes)");
+        _api.Log.Warning($"TMSect: 0x{_tmBase:X} ({_tmEnd - _tmBase} bytes)");
         _api.Log.Warning($"Text base: 0x{_textBase:X}, code size: 0x{_textVSize:X}");
         SetStatus($"Detected. .text=0x{_textBase:X}");
     }
@@ -417,7 +441,7 @@ public class ThemidaPanel : ScrollViewer
             {
                 _guardAddrs.Add(fault);
                 if (_guardHitCount <= 5 || _guardHitCount % 1000 == 0)
-                    _api.Log.Info($"[Guard] {(access == 8 ? "Execute" : access == 0 ? "Read" : "Write")} {fault}");
+                    _api.Log.Info($"[Guard] {(access == 8 ? "Execute" : access == 0 ? "Read" : "Write")} 0x{fault:X}");
                 _phase = Phase.TextStepRearm;
                 evt.ContinueMode = 3;
                 return true;
@@ -441,7 +465,7 @@ public class ThemidaPanel : ScrollViewer
             if (_traceMsvcOep && access == 8)
             {
                 WriteMsvcOep(fault); // writes stub at _msvcOep: call initcookie + jmp fault
-                _api.Log.Warning($"Virtualized MSVC9+ OEP restored: {_msvcOep}");
+                _api.Log.Warning($"Virtualized MSVC9+ OEP restored: 0x{_msvcOep:X}");
                 _oepAddr = _msvcOep;
                 _traceMsvcOep = false;
                 SetStatus($"OEP = 0x{_oepAddr:X}");
@@ -471,7 +495,7 @@ public class ThemidaPanel : ScrollViewer
             if (access == 8)
             {
                 _firstTextExecAddr = fault;
-                _api.Log.Warning($"[Guard] Execute {fault}");
+                _api.Log.Warning($"[Guard] Execute 0x{fault:X}");
                 _phase = Phase.OepStepThrough;
                 evt.ContinueMode = 3;
                 return true;
@@ -479,7 +503,7 @@ public class ThemidaPanel : ScrollViewer
 
             // Read/write from non-TM image code
             if (_guardHitCount <= 5 || _guardHitCount % 1000 == 0)
-                _api.Log.Info($"[Guard] {(access == 8 ? "Execute" : access == 0 ? "Read" : "Write")} {fault}");
+                _api.Log.Info($"[Guard] {(access == 8 ? "Execute" : access == 0 ? "Read" : "Write")} 0x{fault:X}");
 
             if (_guardHitCount > 500000)
             {
@@ -532,7 +556,10 @@ public class ThemidaPanel : ScrollViewer
             bool autoDump = false;
             try { Application.Current?.Dispatcher.Invoke(() => autoDump = _chkAutoDump.IsChecked == true); }
             catch { }
-            if (autoDump) DumpPe();
+            // DumpPe requires break state, which the UI enters only after this filter
+            // returns false — calling it here (listener thread) always failed with
+            // "Must be in Break state". Defer it to OnBreakStateEntered.
+            _dumpOnBreak = autoDump;
             return false; // let UI handle the break
         }
 
@@ -571,7 +598,7 @@ public class ThemidaPanel : ScrollViewer
                 ulong retAddr = _is64 ? BitConverter.ToUInt64(retData) : BitConverter.ToUInt32(retData);
                 if (IsInTmRange(retAddr))
                 {
-                    _api.Log.Info($"Return address points into Themida section: {retAddr}");
+                    _api.Log.Info($"Return address points into Themida section: 0x{retAddr:X}");
                     ulong realOep = TryFindMsvcOep(pid, _firstTextExecAddr);
 
                     if (realOep != 0 && _traceMsvcOep)
@@ -696,7 +723,7 @@ public class ThemidaPanel : ScrollViewer
 
         _api.Memory.WriteMemory(pid, _msvcOep, code);
         _msvcOepWritten = true;
-        _api.Log.Warning($"Virtualized MSVC9+ OEP restored: {_msvcOep}");
+        _api.Log.Warning($"Virtualized MSVC9+ OEP restored: 0x{_msvcOep:X}");
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -718,7 +745,7 @@ public class ThemidaPanel : ScrollViewer
         }
 
         _iatBase = iatAddr;
-        _api.Log.Warning($"IAT: {_iatBase}");
+        _api.Log.Warning($"IAT: 0x{_iatBase:X}");
 
         // Read IAT (Magicmida TraceImports)
         int maxSlots = RemoteDumper.MAX_IAT_SLOTS;
@@ -807,7 +834,7 @@ public class ThemidaPanel : ScrollViewer
         ulong wrapperAddr = _iatData[_iatIdx];
 
         ulong slotAddr = _iatBase + (ulong)(_iatIdx * _ptrSize);
-        _api.Log.Info($"Trace: {wrapperAddr} [{slotAddr}]");
+        _api.Log.Info($"Trace: 0x{wrapperAddr:X} [0x{slotAddr:X}]");
 
         // Reset per-wrapper state
         _vmProbePhase = true;
@@ -876,7 +903,7 @@ public class ThemidaPanel : ScrollViewer
             {
                 ulong retAddr = _is64 ? BitConverter.ToUInt64(retData) : BitConverter.ToUInt32(retData);
                 rsp += (ulong)_ptrSize;
-                _api.Log.Info($"Skipping anti-trace API at {rip}");
+                _api.Log.Info($"Skipping anti-trace API at 0x{rip:X}");
                 evt.NewRip = retAddr;
                 evt.NewRsp = rsp;
                 evt.ContinueMode = 4; // Trace — continue driver-side trace
@@ -902,7 +929,7 @@ public class ThemidaPanel : ScrollViewer
         {
             _iatData[_iatIdx] = rip;
             _iatResolvedCount++;
-            _api.Log.Info($"-> {rip}");
+            _api.Log.Info($"-> 0x{rip:X}");
         }
         else
         {
@@ -1044,7 +1071,7 @@ public class ThemidaPanel : ScrollViewer
         }
 
         if (iatRef == 0) { _api.Log.Error("[IAT] No IAT reference found."); return 0; }
-        _api.Log.Info($"First IAT ref: {iatRef}");
+        _api.Log.Info($"First IAT ref: 0x{iatRef:X}");
 
         // Walk backward to find IAT start (Magicmida)
         int maxSlots = RemoteDumper.MAX_IAT_SLOTS;
@@ -1118,7 +1145,7 @@ public class ThemidaPanel : ScrollViewer
                         // If pointer target is outside .text → IAT ref
                         if (target > textBase + codeSize || target < textBase)
                         {
-                            _api.Log.Info($"Found {address} : {instr}");
+                            _api.Log.Info($"Found 0x{address:X} : {instr}");
                             return memAddr;
                         }
                     }
@@ -1275,7 +1302,19 @@ public class ThemidaPanel : ScrollViewer
     private bool IsInTmRange(ulong addr) => addr >= _tmBase && addr < _tmEnd;
 
     private static ulong GetReg(IReadOnlyList<PluginRegister> regs, string name)
-        => regs.FirstOrDefault(r => r.Name.Equals(name, StringComparison.OrdinalIgnoreCase))?.Value ?? 0;
+    {
+        var reg = regs.FirstOrDefault(r => r.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (reg != null) return reg.Value;
+        // SDK ReadRegisters reports x64 names (RSP/RIP/RAX) even for a 32-bit target:
+        // map "ESP" → "RSP" and keep the low 32 bits.
+        if (name.Length == 3 && (name[0] == 'E' || name[0] == 'e'))
+        {
+            var wide = "R" + name.Substring(1);
+            reg = regs.FirstOrDefault(r => r.Name.Equals(wide, StringComparison.OrdinalIgnoreCase));
+            if (reg != null) return reg.Value & 0xFFFFFFFF;
+        }
+        return 0;
+    }
 
     private void SetStatus(string text)
     {
@@ -1421,6 +1460,18 @@ internal class RemoteDumper
     }
 
     /// <summary>
+    /// Offset of the export DataDirectory in a DLL loaded in THIS (debugger) process.
+    /// Its format follows the host's bitness (PE32+ here), not the target's: using the
+    /// target's x86 layout (0x60) on a host PE32+ image read garbage RVAs and raw
+    /// pointer reads through them can crash the debugger with an uncatchable AV.
+    /// </summary>
+    private static unsafe int HostDataDirOffset(byte* modBase, int lfanew)
+    {
+        ushort magic = *(ushort*)(modBase + lfanew + 0x18);
+        return lfanew + 4 + 20 + (magic == 0x20B ? 0x70 : 0x60);
+    }
+
+    /// <summary>
     /// Build set of ALL export names from a DLL (forwarded + direct).
     /// Used as fallback: if kernelbase exports "FlsAlloc" and kernel32 also exports "FlsAlloc",
     /// we can safely map it to kernel32 (kernel32 forwards to kernelbase anyway).
@@ -1431,7 +1482,7 @@ internal class RemoteDumper
         if (hMod == IntPtr.Zero) return;
         byte* modBase = (byte*)hMod;
         int lfanew = *(int*)(modBase + 0x3C);
-        int ddOff = _is64 ? lfanew + 4 + 20 + 0x70 : lfanew + 4 + 20 + 0x60;
+        int ddOff = HostDataDirOffset(modBase, lfanew);
         uint expRva = *(uint*)(modBase + ddOff);
         if (expRva == 0) return;
         byte* expDir = modBase + expRva;
@@ -1448,7 +1499,7 @@ internal class RemoteDumper
     {
         byte* modBase = (byte*)hMod;
         int lfanew = *(int*)(modBase + 0x3C);
-        int ddOffset = _is64 ? lfanew + 4 + 20 + 0x70 : lfanew + 4 + 20 + 0x60;
+        int ddOffset = HostDataDirOffset(modBase, lfanew);
         uint expRva = *(uint*)(modBase + ddOffset);
         uint expSize = *(uint*)(modBase + ddOffset + 4);
         if (expRva == 0 || expSize == 0) return;
@@ -1509,7 +1560,7 @@ internal class RemoteDumper
         {
             byte* modBase = (byte*)hMod;
             int lfanew = *(int*)(modBase + 0x3C);
-            int ddOff = _is64 ? lfanew + 4 + 20 + 0x70 : lfanew + 4 + 20 + 0x60;
+            int ddOff = HostDataDirOffset(modBase, lfanew);
             uint eRva = *(uint*)(modBase + ddOff);
             uint eSize = *(uint*)(modBase + ddOff + 4);
             if (eRva == 0 || eSize == 0) return;
@@ -1617,11 +1668,11 @@ internal class RemoteDumper
                 addr = (ulong)((long)addr + 5 + disp);
                 continue;
             }
-            // FF 25 disp32 — JMP [RIP+disp32]
+            // FF 25 disp32 — JMP [RIP+disp32] (x64) / JMP [abs32] (x86)
             if (code[0] == 0xFF && code[1] == 0x25)
             {
                 int disp = BitConverter.ToInt32(code, 2);
-                ulong ptr = (ulong)((long)addr + 6 + disp);
+                ulong ptr = _is64 ? (ulong)((long)addr + 6 + disp) : BitConverter.ToUInt32(code, 2);
                 var ptrData = _api.Memory.ReadMemory(_pid, ptr, (uint)_ptrSize);
                 if (ptrData == null) return addr;
                 addr = _is64 ? BitConverter.ToUInt64(ptrData) : BitConverter.ToUInt32(ptrData);
@@ -1681,7 +1732,7 @@ internal class RemoteDumper
         if (head == null || head.Length < 0x40) return;
 
         uint lfanew = BitConverter.ToUInt32(head, 0x3C);
-        if (lfanew + 0x18 > head.Length) return;
+        if ((ulong)lfanew + 0x1A > (ulong)head.Length) return;
 
         ushort magic = BitConverter.ToUInt16(head, (int)lfanew + 0x18);
         bool pe64 = magic == 0x20B;
@@ -1703,9 +1754,10 @@ internal class RemoteDumper
         uint addrOfOrdinals = BitConverter.ToUInt32(expBuf, 36) - expRva;
         uint baseOrdinal = BitConverter.ToUInt32(expBuf, 16);
 
-        if (addrOfFuncs + numFuncs * 4 > expBuf.Length) return;
-        if (addrOfNames + numNames * 4 > expBuf.Length) return;
-        if (addrOfOrdinals + numNames * 2 > expBuf.Length) return;
+        // ulong: a corrupt/packed export header must not wrap the uint sum past the check
+        if ((ulong)addrOfFuncs + (ulong)numFuncs * 4 > (ulong)expBuf.Length) return;
+        if ((ulong)addrOfNames + (ulong)numNames * 4 > (ulong)expBuf.Length) return;
+        if ((ulong)addrOfOrdinals + (ulong)numNames * 2 > (ulong)expBuf.Length) return;
 
         var named = new bool[numFuncs];
         for (int i = 0; i < numNames; i++)
@@ -2037,8 +2089,10 @@ internal class RemoteDumper
             descOff += descSize;
 
             var nameBytes = Encoding.ASCII.GetBytes(thunk.Name);
-            if (strOffset + nameBytes.Length + 1 < importData.Length)
-                Array.Copy(nameBytes, 0, importData, strOffset, nameBytes.Length);
+            // Grow instead of silently dropping the DLL name (descriptor would point at zeros)
+            while (strOffset + nameBytes.Length + 1 >= importData.Length - 0x100)
+                Array.Resize(ref importData, importData.Length + 0x2000);
+            Array.Copy(nameBytes, 0, importData, strOffset, nameBytes.Length);
             strOffset += nameBytes.Length + 1;
 
             foreach (var entry in thunk.Entries)

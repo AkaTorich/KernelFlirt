@@ -256,7 +256,9 @@
                 <Rectangle Width="1" Fill="{DynamicResource BorderBrush}" Margin="8,2" />
 
                 <TextBlock Text="PID:" VerticalAlignment="Center" Margin="4,0" />
+                <!-- Read-only while attached: every keystroke rewrote TargetPid of the live session -->
                 <TextBox x:Name="PidBox" Width="80" VerticalAlignment="Center"
+                         IsReadOnly="{Binding IsDebugHookActive}"
                          Text="{Binding TargetPid, UpdateSourceTrigger=PropertyChanged}" />
                 <Button Command="{Binding ToggleAttachCommand}" Padding="3">
                     <Button.Style>

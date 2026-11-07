@@ -89,6 +89,8 @@ public sealed class NetworkMonitorEngine
     private readonly Dictionary<ulong, NetApiDef> _hooks = new();
     private readonly List<uint> _bpHandles = new();
     private readonly Dictionary<ulong, (NetApiDef Def, NetEvent Entry, uint BpHandle)> _returnHooks = new();
+    // HandleEvent runs on the debug-listener thread, Start/Stop on the UI thread
+    private readonly object _lock = new();
     private int _eventIndex;
 
     public event Action<NetEvent>? OnNetEvent;
@@ -175,63 +177,75 @@ public sealed class NetworkMonitorEngine
 
     public int Start()
     {
-        if (IsMonitoring) return 0;
-
-        uint pid = _api.TargetPid;
-        int installed = 0;
-
-        foreach (var def in ApiDefs)
+        lock (_lock)
         {
-            ulong addr = _api.Symbols.ResolveNameToAddress($"{def.Module}!{def.Function}");
-            if (addr == 0)
-                addr = _api.Symbols.ResolveNameToAddress($"{def.Module}.dll!{def.Function}");
-            if (addr == 0) continue;
-            if (_hooks.ContainsKey(addr)) continue;
+            if (IsMonitoring) return 0;
 
-            var h = _api.Breakpoints.SetBreakpoint(pid, 0, addr, PluginBreakpointType.Software);
-            if (!h.HasValue) continue;
+            uint pid = _api.TargetPid;
+            int installed = 0;
 
-            _hooks[addr] = def;
-            _bpHandles.Add(h.Value);
-            installed++;
+            foreach (var def in ApiDefs)
+            {
+                ulong addr = _api.Symbols.ResolveNameToAddress($"{def.Module}!{def.Function}");
+                if (addr == 0)
+                    addr = _api.Symbols.ResolveNameToAddress($"{def.Module}.dll!{def.Function}");
+                if (addr == 0) continue;
+                if (_hooks.ContainsKey(addr)) continue;
+
+                var h = _api.Breakpoints.SetBreakpoint(pid, 0, addr, PluginBreakpointType.Software);
+                if (!h.HasValue) continue;
+
+                _hooks[addr] = def;
+                _bpHandles.Add(h.Value);
+                installed++;
+            }
+
+            IsMonitoring = true;
+            return installed;
         }
-
-        IsMonitoring = true;
-        return installed;
     }
 
     public void Stop()
     {
-        foreach (var h in _bpHandles)
-            _api.Breakpoints.RemoveBreakpoint(h);
-        foreach (var (_, (_, _, h)) in _returnHooks)
-            _api.Breakpoints.RemoveBreakpoint(h);
+        lock (_lock)
+        {
+            foreach (var h in _bpHandles)
+                _api.Breakpoints.RemoveBreakpoint(h);
+            foreach (var (_, (_, _, h)) in _returnHooks)
+                _api.Breakpoints.RemoveBreakpoint(h);
 
-        _hooks.Clear();
-        _bpHandles.Clear();
-        _returnHooks.Clear();
-        IsMonitoring = false;
+            _hooks.Clear();
+            _bpHandles.Clear();
+            _returnHooks.Clear();
+            IsMonitoring = false;
+        }
     }
 
     /// <summary>
-    /// Handle a debug event. Returns true if consumed (auto-continues).
+    /// Handle a debug event. Returns true if consumed.
+    /// The host resumes the target itself after a filter returns true
+    /// (ContinueMode 0 on a breakpoint = step past INT3), so no Continue() here:
+    /// calling it too issued a second continue and restarted the debug listener.
     /// </summary>
     public bool HandleEvent(PluginDebugEvent evt)
     {
         if (evt.Type != PluginDebugEventType.Breakpoint) return false;
 
-        // Check entry hooks
-        if (_hooks.TryGetValue(evt.Address, out var def))
+        lock (_lock)
         {
-            HandleEntry(evt, def);
-            return true;
-        }
+            // Check entry hooks
+            if (_hooks.TryGetValue(evt.Address, out var def))
+            {
+                HandleEntry(evt, def);
+                return true;
+            }
 
-        // Check return hooks
-        if (_returnHooks.TryGetValue(evt.Address, out var retInfo))
-        {
-            HandleReturn(evt, retInfo.Def, retInfo.Entry, retInfo.BpHandle);
-            return true;
+            // Check return hooks
+            if (_returnHooks.TryGetValue(evt.Address, out var retInfo))
+            {
+                HandleReturn(evt, retInfo.Def, retInfo.Entry, retInfo.BpHandle);
+                return true;
+            }
         }
 
         return false;
@@ -243,12 +257,15 @@ public sealed class NetworkMonitorEngine
         uint tid = evt.ThreadId;
         bool is32 = _api.Is32Bit;
 
+        // IMemoryApi.ReadRegisters always returns x64 names (RCX, RSP, ...) even for a
+        // WOW64 target, so "ESP"/"ECX" lookups returned 0 and all x86 args were lost.
         var regs = _api.Memory.ReadRegisters(pid, tid);
-        ulong arg1 = GetReg(regs, is32 ? "ECX" : "RCX");
-        ulong arg2 = GetReg(regs, is32 ? "EDX" : "RDX");
-        ulong arg3 = GetReg(regs, is32 ? "R8" : "R8");
-        ulong arg4 = GetReg(regs, is32 ? "R9" : "R9");
-        ulong rsp = GetReg(regs, is32 ? "ESP" : "RSP");
+        ulong arg1 = GetReg(regs, "RCX");
+        ulong arg2 = GetReg(regs, "RDX");
+        ulong arg3 = GetReg(regs, "R8");
+        ulong arg4 = GetReg(regs, "R9");
+        ulong rsp = GetReg(regs, "RSP", "ESP");
+        if (is32) rsp &= 0xFFFFFFFF;
 
         // For x86 __stdcall: args on stack
         if (is32 && rsp != 0)
@@ -263,6 +280,9 @@ public sealed class NetworkMonitorEngine
         int dataSize = 0;
         string preview = "";
         int socket = (int)arg1;
+        // *W functions and all of WinHTTP take UTF-16 strings; reading them as ASCII
+        // stopped at the first zero byte and showed only the first character.
+        bool wide = def.Function.EndsWith('W') || def.Module == "winhttp";
 
         switch (def.Id)
         {
@@ -354,7 +374,7 @@ public sealed class NetworkMonitorEngine
                 break;
 
             case NetFunc.gethostbyname:
-                details = $"name=\"{ReadStringAt(pid, arg1)}\"";
+                details = $"name=\"{ReadStringAt(pid, arg1, wide)}\"";
                 socket = 0;
                 break;
 
@@ -365,8 +385,8 @@ public sealed class NetworkMonitorEngine
 
             case NetFunc.getaddrinfo:
             case NetFunc.GetAddrInfoW:
-                var nodeName = ReadStringAt(pid, arg1);
-                var serviceName = ReadStringAt(pid, arg2);
+                var nodeName = ReadStringAt(pid, arg1, wide);
+                var serviceName = ReadStringAt(pid, arg2, wide);
                 details = $"node=\"{nodeName}\" service=\"{serviceName}\"";
                 socket = 0;
                 break;
@@ -384,7 +404,7 @@ public sealed class NetworkMonitorEngine
             // ── WinINet ─────────────────────────────────────────────────
             case NetFunc.InternetOpenA:
             case NetFunc.InternetOpenW:
-                var agent = ReadStringAt(pid, arg1);
+                var agent = ReadStringAt(pid, arg1, wide);
                 details = $"agent=\"{agent}\" access={arg2}";
                 socket = 0;
                 break;
@@ -392,14 +412,14 @@ public sealed class NetworkMonitorEngine
             case NetFunc.InternetConnectA:
             case NetFunc.InternetConnectW:
             case NetFunc.WinHttpConnect:
-                var server = ReadStringAt(pid, arg2);
+                var server = ReadStringAt(pid, arg2, wide);
                 details = $"handle=0x{arg1:X} server=\"{server}\" port={arg3}";
                 socket = 0;
                 break;
 
             case NetFunc.InternetOpenUrlA:
             case NetFunc.InternetOpenUrlW:
-                var url = ReadStringAt(pid, arg2);
+                var url = ReadStringAt(pid, arg2, wide);
                 details = $"handle=0x{arg1:X} url=\"{url}\"";
                 socket = 0;
                 break;
@@ -407,8 +427,8 @@ public sealed class NetworkMonitorEngine
             case NetFunc.HttpOpenRequestA:
             case NetFunc.HttpOpenRequestW:
             case NetFunc.WinHttpOpenRequest:
-                var verb = ReadStringAt(pid, arg2);
-                var path = ReadStringAt(pid, arg3);
+                var verb = ReadStringAt(pid, arg2, wide);
+                var path = ReadStringAt(pid, arg3, wide);
                 details = $"handle=0x{arg1:X} verb=\"{verb}\" path=\"{path}\"";
                 socket = 0;
                 break;
@@ -452,7 +472,7 @@ public sealed class NetworkMonitorEngine
                 break;
 
             case NetFunc.WinHttpOpen:
-                var userAgent = ReadStringAt(pid, arg1);
+                var userAgent = ReadStringAt(pid, arg1, wide);
                 details = $"agent=\"{userAgent}\" access={arg2}";
                 socket = 0;
                 break;
@@ -462,8 +482,8 @@ public sealed class NetworkMonitorEngine
             case NetFunc.URLDownloadToFileW:
             case NetFunc.URLDownloadToCacheFileA:
             case NetFunc.URLDownloadToCacheFileW:
-                var dlUrl = ReadStringAt(pid, arg2);
-                var dlPath = ReadStringAt(pid, arg3);
+                var dlUrl = ReadStringAt(pid, arg2, wide);
+                var dlPath = ReadStringAt(pid, arg3, wide);
                 details = $"url=\"{dlUrl}\" path=\"{dlPath}\"";
                 socket = 0;
                 break;
@@ -496,14 +516,13 @@ public sealed class NetworkMonitorEngine
             if (rh.HasValue)
                 _returnHooks[retAddr] = (def, entry, rh.Value);
         }
-
-        _api.Continue();
     }
 
     private void HandleReturn(PluginDebugEvent evt, NetApiDef def, NetEvent entry, uint bpHandle)
     {
         var regs = _api.Memory.ReadRegisters(evt.ProcessId, evt.ThreadId);
-        ulong rax = GetReg(regs, _api.Is32Bit ? "EAX" : "RAX");
+        ulong rax = GetReg(regs, "RAX", "EAX");
+        if (_api.Is32Bit) rax &= 0xFFFFFFFF;
 
         string retStr = def.Id switch
         {
@@ -525,7 +544,6 @@ public sealed class NetworkMonitorEngine
 
         _api.Breakpoints.RemoveBreakpoint(bpHandle);
         _returnHooks.Remove(evt.Address);
-        _api.Continue();
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
@@ -564,11 +582,18 @@ public sealed class NetworkMonitorEngine
         return $"family={family}";
     }
 
-    private string ReadStringAt(uint pid, ulong addr)
+    private string ReadStringAt(uint pid, ulong addr, bool wide = false)
     {
         if (addr == 0) return "<null>";
         var data = _api.Memory.ReadMemory(pid, addr, 256);
         if (data == null) return "?";
+        if (wide)
+        {
+            // UTF-16LE: terminator is a zero WCHAR at an even offset
+            int wend = 0;
+            while (wend + 1 < data.Length && (data[wend] != 0 || data[wend + 1] != 0)) wend += 2;
+            return Encoding.Unicode.GetString(data, 0, wend);
+        }
         int end = Array.IndexOf(data, (byte)0);
         if (end < 0) end = data.Length;
         return Encoding.ASCII.GetString(data, 0, Math.Min(end, 128));
@@ -588,11 +613,12 @@ public sealed class NetworkMonitorEngine
         return data != null ? BitConverter.ToUInt32(data) : 0;
     }
 
-    private static ulong GetReg(IReadOnlyList<PluginRegister>? regs, string name)
+    private static ulong GetReg(IReadOnlyList<PluginRegister>? regs, string name, string? altName = null)
     {
         if (regs == null) return 0;
         foreach (var r in regs)
-            if (r.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            if (r.Name.Equals(name, StringComparison.OrdinalIgnoreCase) ||
+                (altName != null && r.Name.Equals(altName, StringComparison.OrdinalIgnoreCase)))
                 return r.Value;
         return 0;
     }

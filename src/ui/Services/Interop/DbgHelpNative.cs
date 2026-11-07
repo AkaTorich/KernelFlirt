@@ -126,7 +126,12 @@ internal static class DbgHelpNative
         uint size = (uint)Marshal.ReadInt32(ptr, 28);           // Size at offset 28
         ulong address = (ulong)Marshal.ReadInt64(ptr, 56);      // Address at offset 56
         int nameLen = Marshal.ReadInt32(ptr, 76);                // NameLen at offset 76
-        string name = Marshal.PtrToStringUni(ptr + SYMBOL_INFO_NAME_OFFSET, nameLen) ?? "";
+        // NameLen — полная длина имени; при усечении она больше буфера (MaxNameLen),
+        // и чтение nameLen символов уходило бы за пределы выделенной памяти.
+        int maxNameLen = Marshal.ReadInt32(ptr, 80);             // MaxNameLen at offset 80
+        if (maxNameLen > 0 && nameLen > maxNameLen) nameLen = maxNameLen;
+        if (nameLen < 0) nameLen = 0;
+        string name = (Marshal.PtrToStringUni(ptr + SYMBOL_INFO_NAME_OFFSET, nameLen) ?? "").TrimEnd('\0');
         return (name, address, size);
     }
 

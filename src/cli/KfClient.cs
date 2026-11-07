@@ -12,8 +12,11 @@ internal sealed class KfClient : IDisposable
     private const int DefaultRelayPort = 31337;
     private const int MaxBufferSize = 0x800000;  // 8 МБ — потолок для READ_MEMORY и т.п.
 
-    // Локальный режим
-    private SafeFileHandle? _handle;
+    // Локальный режим. Два хендла, как у релея (g_hDeviceCmd/g_hDeviceDbg):
+    // хендл открыт без FILE_FLAG_OVERLAPPED, а на синхронном file object
+    // I/O-менеджер выполняет запросы строго по одному. Висящий WAIT_DEBUG_EVENT
+    // на общем хендле заблокировал бы все остальные IOCTL до прихода события.
+    private SafeFileHandle? _handle, _dbgHandle;
     // Удалённый режим
     private TcpClient? _tcpClient, _dbgTcpClient;
     private NetworkStream? _netStream, _dbgNetStream;
@@ -45,19 +48,26 @@ internal sealed class KfClient : IDisposable
     private const uint GENERIC_READ = 0x80000000;
     private const uint GENERIC_WRITE = 0x40000000;
     private const uint OPEN_EXISTING = 3;
+    private const uint FILE_SHARE_READ_WRITE = 0x1 | 0x2;
 
     // ── Подключение ───────────────────────────────────────────────────────
 
     public bool ConnectLocal()
     {
+        Disconnect();
         _isRemote = false;
-        _handle = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, 0,
+        _handle = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ_WRITE,
                               IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-        return IsConnected;
+        if (!IsConnected) return false;
+        _dbgHandle = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ_WRITE,
+                                 IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+        if (_dbgHandle.IsInvalid) { _dbgHandle.Dispose(); _dbgHandle = null; }
+        return true;
     }
 
     public bool ConnectRemote(string host, int port = DefaultRelayPort)
     {
+        Disconnect();
         try
         {
             _isRemote = true;
@@ -86,6 +96,7 @@ internal sealed class KfClient : IDisposable
     public void Disconnect()
     {
         _handle?.Dispose(); _handle = null;
+        _dbgHandle?.Dispose(); _dbgHandle = null;
         _netStream = null; _tcpClient?.Dispose(); _tcpClient = null;
         _dbgNetStream = null; _dbgTcpClient?.Dispose(); _dbgTcpClient = null;
         _isRemote = false;
@@ -97,15 +108,15 @@ internal sealed class KfClient : IDisposable
 
     private (bool ok, byte[]? output) SendIoctl(uint ioctl, byte[]? input, int maxOut)
         => _isRemote ? SendRemote(ioctl, input, maxOut, dbg: false)
-                     : SendLocal(ioctl, input, maxOut);
+                     : SendLocal(_handle, ioctl, input, maxOut);
 
     private (bool ok, byte[]? output) SendIoctlDbg(uint ioctl, byte[]? input, int maxOut)
         => _isRemote ? SendRemote(ioctl, input, maxOut, dbg: true)
-                     : SendLocal(ioctl, input, maxOut);
+                     : SendLocal(_dbgHandle ?? _handle, ioctl, input, maxOut);
 
-    private (bool ok, byte[]? output) SendLocal(uint ioctl, byte[]? input, int maxOut)
+    private static (bool ok, byte[]? output) SendLocal(SafeFileHandle? handle, uint ioctl, byte[]? input, int maxOut)
     {
-        if (_handle == null || _handle.IsInvalid) return (false, null);
+        if (handle == null || handle.IsInvalid || handle.IsClosed) return (false, null);
 
         IntPtr inPtr = IntPtr.Zero, outPtr = IntPtr.Zero;
         try
@@ -119,7 +130,7 @@ internal sealed class KfClient : IDisposable
             }
             if (maxOut > 0) outPtr = Marshal.AllocHGlobal(maxOut);
 
-            if (DeviceIoControl(_handle, ioctl, inPtr, inSize, outPtr, (uint)maxOut,
+            if (DeviceIoControl(handle, ioctl, inPtr, inSize, outPtr, (uint)maxOut,
                                 out var bytesReturned, IntPtr.Zero))
             {
                 byte[]? output = null;
@@ -159,7 +170,8 @@ internal sealed class KfClient : IDisposable
                 ReadExact(stream, header, 12);
                 uint success = BitConverter.ToUInt32(header, 0);
                 uint outSize = BitConverter.ToUInt32(header, 8);
-                if (outSize > MaxBufferSize) return (false, null);
+                if (outSize > MaxBufferSize)
+                    throw new InvalidDataException($"relay output too large: {outSize}");
 
                 byte[]? output = null;
                 if (outSize > 0)
@@ -169,8 +181,25 @@ internal sealed class KfClient : IDisposable
                 }
                 return (success != 0, output);
             }
-            catch { return (false, null); }
+            catch
+            {
+                // Таймаут/обрыв посреди ответа: в потоке остались непрочитанные
+                // байты этого ответа, и следующий запрос прочёл бы их как свой
+                // заголовок. Канал рассинхронизирован — закрываем его.
+                DropChannel(stream, dbg);
+                return (false, null);
+            }
         }
+    }
+
+    /// <summary>Связь с релеем потеряна: рвём оба канала (CMD и DBG), IsConnected
+    /// становится false. Если сбойный поток уже не текущий (успели переподключиться) —
+    /// ничего не трогаем, чтобы не закрыть новое соединение.</summary>
+    private void DropChannel(NetworkStream stream, bool dbg)
+    {
+        if (!ReferenceEquals(stream, dbg ? _dbgNetStream : _netStream)) return;
+        _netStream = null; _tcpClient?.Dispose(); _tcpClient = null;
+        _dbgNetStream = null; _dbgTcpClient?.Dispose(); _dbgTcpClient = null;
     }
 
     private static void ReadExact(NetworkStream s, byte[] buf, int count)
@@ -404,7 +433,8 @@ internal sealed class KfClient : IDisposable
         int end = offset;
         int hardLimit = Math.Min(offset + maxChars, buf.Length);
         while (end < hardLimit && buf[end] != 0) end++;
-        return System.Text.Encoding.ASCII.GetString(buf, offset, end - offset);
+        // Latin1 — байт в байт: имена в CP_ACP не превращаются в '?' (как у ASCII).
+        return System.Text.Encoding.Latin1.GetString(buf, offset, end - offset);
     }
 
     /// <summary>Читает UTF-16 (LE) строку из <paramref name="buf"/> по смещению,

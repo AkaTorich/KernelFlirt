@@ -284,7 +284,7 @@ public class DebuggerTools
             "Manually provide section table for a module when PE header is destroyed by a packer",
             new { type = "object", properties = new {
                 module_name = new { type = "string", description = "Module name (must already be in module list)" },
-                sections    = new { type = "string", description = "JSON array: [{\"name\":\".text\",\"va\":\"0x1000\",\"vsize\":4096,\"chr\":0x60000020}, ...]" }
+                sections    = new { type = "string", description = "JSON array: [{\"name\":\".text\",\"va\":\"0x1000\",\"vsize\":4096,\"chr\":1610612768}, ...] (chr is a decimal number, e.g. 1610612768 = 0x60000020)" }
             }, required = new[] { "module_name", "sections" } }),
 
         // ── High-level analysis ─────────────────────────────────────────
@@ -413,7 +413,9 @@ public class DebuggerTools
             if (!_api.IsConnected && toolName != "get_debugger_state")
                 return "Error: Not connected to target";
 
-            using var args = JsonDocument.Parse(argumentsJson);
+            // Инструменты без параметров приходят с пустой строкой аргументов (Anthropic, часть
+            // OpenAI-совместимых) — JsonDocument.Parse("") бросает, и инструмент не выполнялся.
+            using var args = JsonDocument.Parse(string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson);
             var root = args.RootElement;
 
             return toolName switch
@@ -638,7 +640,7 @@ public class DebuggerTools
         var addr    = ParseAddress(args.GetProperty("address").GetString()!);
         var ptrSize = _api.Is32Bit ? 4u : 8u;
         var data    = _api.Memory.ReadMemory(_api.TargetPid, addr, ptrSize);
-        if (data == null) return $"Failed to read memory at 0x{addr:X}";
+        if (data == null || data.Length < ptrSize) return $"Failed to read memory at 0x{addr:X}";
 
         ulong ptr = ptrSize == 8
             ? BitConverter.ToUInt64(data, 0)
@@ -1236,24 +1238,28 @@ public class DebuggerTools
     private string ExecDumpPeb()
     {
         if (!_api.IsBreakState) return "Error: Process must be in break state";
-        var (peb64, _) = _api.Process.GetPebAddress(_api.TargetPid);
-        if (peb64 == 0) return "Failed to get PEB address";
+        var (peb64, peb32) = _api.Process.GetPebAddress(_api.TargetPid);
+        // 32-битная (WOW64) цель: смотрит в PEB32 со своей раскладкой полей,
+        // 64-битный PEB с x64-смещениями дал бы не те значения, что проверяет программа.
+        bool x86 = _api.Is32Bit && peb32 != 0;
+        ulong pebAddr = x86 ? peb32 : peb64;
+        if (pebAddr == 0) return "Failed to get PEB address";
 
-        var data = _api.Memory.ReadMemory(_api.TargetPid, peb64, 0x400);
-        if (data == null) return $"Failed to read PEB at 0x{peb64:X}";
+        var data = _api.Memory.ReadMemory(_api.TargetPid, pebAddr, 0x400);
+        if (data == null || data.Length < 0x120) return $"Failed to read PEB at 0x{pebAddr:X}";
 
         var sb = new StringBuilder();
-        sb.AppendLine($"PEB @ 0x{peb64:X}");
+        sb.AppendLine($"PEB{(x86 ? "32" : "")} @ 0x{pebAddr:X}");
 
         byte beingDebugged = data[2];
-        ulong imageBase = BitConverter.ToUInt64(data, 0x10);
-        ulong ldr       = BitConverter.ToUInt64(data, 0x18);
-        ulong procParms = BitConverter.ToUInt64(data, 0x20);
-        ulong heap      = BitConverter.ToUInt64(data, 0x30);
-        uint  ntGlobal  = BitConverter.ToUInt32(data, 0xBC);
-        uint  numProc   = BitConverter.ToUInt32(data, 0xB8);
-        uint  osMajor   = BitConverter.ToUInt32(data, 0x118);
-        uint  osMinor   = BitConverter.ToUInt32(data, 0x11C);
+        ulong imageBase = x86 ? BitConverter.ToUInt32(data, 0x08) : BitConverter.ToUInt64(data, 0x10);
+        ulong ldr       = x86 ? BitConverter.ToUInt32(data, 0x0C) : BitConverter.ToUInt64(data, 0x18);
+        ulong procParms = x86 ? BitConverter.ToUInt32(data, 0x10) : BitConverter.ToUInt64(data, 0x20);
+        ulong heap      = x86 ? BitConverter.ToUInt32(data, 0x18) : BitConverter.ToUInt64(data, 0x30);
+        uint  ntGlobal  = BitConverter.ToUInt32(data, x86 ? 0x68 : 0xBC);
+        uint  numProc   = BitConverter.ToUInt32(data, x86 ? 0x64 : 0xB8);
+        uint  osMajor   = BitConverter.ToUInt32(data, x86 ? 0xA4 : 0x118);
+        uint  osMinor   = BitConverter.ToUInt32(data, x86 ? 0xA8 : 0x11C);
 
         sb.AppendLine($"  BeingDebugged    : {beingDebugged}");
         sb.AppendLine($"  ImageBaseAddress : 0x{imageBase:X}");
@@ -1269,10 +1275,12 @@ public class DebuggerTools
             var pp = _api.Memory.ReadMemory(_api.TargetPid, procParms, 0x100);
             if (pp != null && pp.Length >= 0x80)
             {
-                ushort imgLen = BitConverter.ToUInt16(pp, 0x60);
-                ulong  imgBuf = BitConverter.ToUInt64(pp, 0x68);
-                ushort cmdLen = BitConverter.ToUInt16(pp, 0x70);
-                ulong  cmdBuf = BitConverter.ToUInt64(pp, 0x78);
+                // RTL_USER_PROCESS_PARAMETERS: x64 — ImagePathName@0x60, CommandLine@0x70;
+                // x86 — ImagePathName@0x38, CommandLine@0x40 (UNICODE_STRING32, буфер 4 байта)
+                ushort imgLen = BitConverter.ToUInt16(pp, x86 ? 0x38 : 0x60);
+                ulong  imgBuf = x86 ? BitConverter.ToUInt32(pp, 0x3C) : BitConverter.ToUInt64(pp, 0x68);
+                ushort cmdLen = BitConverter.ToUInt16(pp, x86 ? 0x40 : 0x70);
+                ulong  cmdBuf = x86 ? BitConverter.ToUInt32(pp, 0x44) : BitConverter.ToUInt64(pp, 0x78);
                 if (imgBuf != 0 && imgLen > 0)
                 {
                     var s = _api.Memory.ReadMemory(_api.TargetPid, imgBuf, imgLen);
@@ -1483,8 +1491,12 @@ public class DebuggerTools
         int shown = 0;
         for (int i = 0; i < (int)numNames && shown < 500; i++)
         {
+            if (i * 4 + 4 > names.Length || i * 2 + 2 > ords.Length) break;
             uint nameRva = BitConverter.ToUInt32(names, i * 4);
             ushort ord   = BitConverter.ToUInt16(ords, i * 2);
+            // Порченый/упакованный экспорт: ординал за пределами AddressOfFunctions
+            // ронял весь вывод исключением — пропускаем такую запись
+            if (ord * 4 + 4 > funcs.Length) continue;
             uint funcRva = BitConverter.ToUInt32(funcs, ord * 4);
 
             var nameBytes = _api.Memory.ReadMemory(_api.TargetPid, baseAddr + nameRva, 128);
@@ -1529,10 +1541,13 @@ public class DebuggerTools
         decoder.IP     = textBase;
 
         var results = new List<(ulong addr, string type)>();
-        while (decoder.IP < textBase + textSize && results.Count < 100)
+        // Граница — реально прочитанные байты; на невалидной инструкции (данные, выравнивание
+        // внутри .text) не обрываем скан целиком — декодер сам сдвигается дальше.
+        var codeEnd = textBase + (ulong)code.Length;
+        while (decoder.IP < codeEnd && results.Count < 100)
         {
             var instr = decoder.Decode();
-            if (instr.IsInvalid) break;
+            if (instr.IsInvalid) { if (instr.Length == 0) break; continue; }
 
             ulong instrTarget = 0;
             string type = "";
@@ -1544,7 +1559,10 @@ public class DebuggerTools
                     type = instr.FlowControl == FlowControl.Call ? "CALL" : "JMP";
                 }
             }
-            else if (instr.Mnemonic == Mnemonic.Lea && instr.MemoryBase == Register.RIP)
+            else if (instr.Mnemonic == Mnemonic.Lea &&
+                     (instr.MemoryBase == Register.RIP ||
+                      // x86: адресации от RIP нет, ссылка — абсолютный адрес lea r32, [imm32]
+                      (bitness == 32 && instr.MemoryBase == Register.None && instr.MemoryIndex == Register.None)))
             {
                 instrTarget = instr.MemoryDisplacement64;
                 type = "LEA";
@@ -1619,15 +1637,28 @@ public class DebuggerTools
         }
         else
         {
-            if (instr.Length == 2)
-                patch = new byte[] { 0xEB, code[1] }; // short JMP
-            else
+            // Смещение считаем от цели перехода, а не копируем: у Jcc rel32 длина 6 байт
+            // (0F 8x), у JMP rel32 — 5, и скопированный rel32 уводил на байт мимо цели;
+            // с префиксами (3E 74 xx) копирование брало вообще не те байты.
+            ulong target = instr.NearBranchTarget;
+            patch = new byte[instr.Length];
+            Array.Fill(patch, (byte)0x90);
+            long rel8 = (long)target - (long)(addr + 2);
+            if (rel8 is >= sbyte.MinValue and <= sbyte.MaxValue)
             {
-                patch = new byte[instr.Length];
-                Array.Fill(patch, (byte)0x90);
-                patch[0] = 0xE9;
-                Buffer.BlockCopy(code, instr.Length - 4, patch, 1, 4); // reuse rel32
+                patch[0] = 0xEB; // short JMP
+                patch[1] = (byte)(sbyte)rel8;
             }
+            else if (instr.Length >= 5)
+            {
+                long rel32 = (long)target - (long)(addr + 5);
+                if (rel32 is < int.MinValue or > int.MaxValue)
+                    return $"Jump target 0x{target:X} is out of rel32 range";
+                patch[0] = 0xE9;
+                BitConverter.GetBytes((int)rel32).CopyTo(patch, 1);
+            }
+            else
+                return $"Cannot encode JMP to 0x{target:X} in {instr.Length} bytes";
         }
 
         var ok = _api.Memory.WriteMemory(_api.TargetPid, addr, patch);
@@ -1742,11 +1773,13 @@ public class DebuggerTools
     {
         var addr = ParseAddress(args.GetProperty("address").GetString()!);
         var data = _api.Memory.ReadMemory(_api.TargetPid, addr, 16);
-        if (data == null) return $"Failed to read at 0x{addr:X}";
+        if (data == null || data.Length < 16) return $"Failed to read at 0x{addr:X}";
 
         ushort len    = BitConverter.ToUInt16(data, 0);
         ushort maxLen = BitConverter.ToUInt16(data, 2);
-        ulong  buf    = BitConverter.ToUInt64(data, _api.Is32Bit ? 4 : 8);
+        // x86: Buffer — 4-байтный указатель по смещению 4; ToUInt64 захватывал бы
+        // ещё 4 байта соседней памяти в старшую половину адреса
+        ulong  buf    = _api.Is32Bit ? BitConverter.ToUInt32(data, 4) : BitConverter.ToUInt64(data, 8);
 
         if (buf == 0 || len == 0) return $"UNICODE_STRING at 0x{addr:X}: Length={len}, Buffer=NULL";
 
@@ -1836,8 +1869,8 @@ C# REPL with full debugger API access. Variables persist between executions.
 | `print("text")` | Print to output |
 | `ReadMem(addr, size)` | Read bytes |
 | `WriteMem(addr, data)` | Write bytes |
-| `ReadString(addr)` | ASCII string |
-| `ReadWString(addr)` | Unicode string |
+| `ReadString(addr, maxLen)` | ASCII string |
+| `ReadWString(addr, maxLen)` | Unicode string (maxLen in chars) |
 | `ReadPtr(addr)` | Read pointer |
 | `ReadU32(addr)` / `ReadU64(addr)` | Read uint |
 | `Reg("RAX")` | Register value |
@@ -1875,7 +1908,10 @@ foreach (var r in regs.Where(r => !r.IsFlag)) print($"{r.Name,-4} = 0x{r.Value:X
 var target = Addr("ws2_32!send");
 api.OnDebugEventFilter += evt => {
     if (evt.Address != target) return false;
-    print($"send({(int)Reg("R8")}): {Encoding.ASCII.GetString(ReadMem(ReadPtr(Reg("RDX")), (uint)Math.Min((int)Reg("R8"), 128)))}");
+    // registers of the thread that hit the BP (Reg() reads the selected thread); RDX = buf itself
+    var r = api.Memory.ReadRegisters(evt.ProcessId, evt.ThreadId);
+    ulong buf = r.First(x => x.Name == "RDX").Value; int len = (int)r.First(x => x.Name == "R8").Value;
+    print($"send({len}): {Encoding.ASCII.GetString(ReadMem(buf, (uint)Math.Min(len, 128)) ?? Array.Empty<byte>())}");
     return false;
 };
 api.Breakpoints.SetBreakpoint(api.TargetPid, 0, target, PluginBreakpointType.Software);

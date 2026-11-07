@@ -266,6 +266,23 @@ KfWriteRegisters(
         BOOLEAN csOk = (cs == 0x10 || cs == 0x33 || cs == 0x23);
         BOOLEAN ssOk = (ss == 0x18 || ss == 0x2B || ss == 0x00);
 
+        /* Уровень привилегий кадра менять нельзя: CS=0x10 в кадре потока
+         * пользователя отправил бы IRET исполнять код пользователя в ядре
+         * (SMEP — синий экран), а SS=0 при возврате в режим пользователя
+         * даёт #GP. Кадр пользователя: CS 0x33/0x23, SS 0x2B, адреса ниже
+         * границы ядра; кадр ядра: CS 0x10, SS 0x18/0. */
+        {
+            USHORT origCs = TF_READ16(pTrapFrame, TF_SEGCS);
+            if ((origCs & 3) == 3) {
+                if (cs == 0x10 || ss != 0x2B ||
+                    rip >= 0x0000800000000000ULL || rsp >= 0x0000800000000000ULL)
+                    csOk = FALSE;
+            } else {
+                if (cs != 0x10 || ss == 0x2B)
+                    csOk = FALSE;
+            }
+        }
+
         if (!csOk || !ssOk || !ripCanonical || !rspCanonical) {
             DbgPrint("[KernelFlirt] WriteRegs(TID %u): rejected — CS=0x%X SS=0x%X "
                      "RIP=%p RSP=%p\n",
@@ -295,7 +312,16 @@ KfWriteRegisters(
         /* Hardware frame */
         *(ULONG64 *)((UCHAR *)pTrapFrame + TF_RIP) = input->Registers.Rip;
         *(ULONG64 *)((UCHAR *)pTrapFrame + TF_RSP) = input->Registers.Rsp;
-        *(ULONG64 *)((UCHAR *)pTrapFrame + TF_EFLAGS) = input->Registers.Rflags;
+        /* Менять можно только флаги, доступные программе (CF PF AF ZF SF TF
+         * DF OF AC ID). IOPL, IF, VM, NT и прочие берутся из текущего кадра:
+         * иначе IRET выдаст потоку пользователя доступ к портам (IOPL=3)
+         * или вернёт его с запрещёнными прерываниями. */
+        {
+            const ULONG64 userMask = 0x240DD5ULL;
+            ULONG64 curFlags = TF_READ64(pTrapFrame, TF_EFLAGS);
+            *(ULONG64 *)((UCHAR *)pTrapFrame + TF_EFLAGS) =
+                (curFlags & ~userMask) | (input->Registers.Rflags & userMask);
+        }
 
         /* Segments */
         *(USHORT *)((UCHAR *)pTrapFrame + TF_SEGCS) = input->Registers.Cs;
@@ -362,7 +388,7 @@ KfWriteRip(
     }
 
     if (!MmIsAddressValid(pTrapFrame) ||
-        !MmIsAddressValid((UCHAR *)pTrapFrame + TF_RSP)) {
+        !MmIsAddressValid((UCHAR *)pTrapFrame + TF_SEGSS)) {
         DbgPrint("[KernelFlirt] WriteRip(TID %u): TrapFrame=%p — pages not resident\n",
                  input->ThreadId, pTrapFrame);
         ObDereferenceObject(thread);
@@ -382,6 +408,14 @@ KfWriteRip(
         if (input->Flags & KF_WRIP_SET_RSP) {
             rspOk = (input->NewRsp < 0x0000800000000000ULL) ||
                     (input->NewRsp >= 0xFFFF800000000000ULL);
+        }
+        /* Кадр ядра (CS=0x10) нельзя отправить на адрес пользователя:
+         * исполнение кода пользователя в ядре = SMEP = синий экран. */
+        if ((TF_READ16(pTrapFrame, TF_SEGCS) & 3) == 0) {
+            if (input->NewRip < 0xFFFF800000000000ULL)
+                ripOk = FALSE;
+            if ((input->Flags & KF_WRIP_SET_RSP) && input->NewRsp < 0xFFFF800000000000ULL)
+                rspOk = FALSE;
         }
         if (!ripOk || !rspOk) {
             DbgPrint("[KernelFlirt] WriteRip(TID %u): non-canonical RIP=%p RSP=%p\n",

@@ -28,8 +28,15 @@ DRIVER_DISPATCH   KfSystemControl;
 /* Defined in ioctl.c */
 extern NTSTATUS KfDispatchIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 
+/* Defined in breakpoint.c */
+extern void KfRemoveAllBreakpoints(void);
+
 /* Globals */
 PDEVICE_OBJECT g_DeviceObject = NULL;
+
+/* ntifs.h: TRUE, если в маркере включена группа «Администраторы»
+ * (процесс запущен с повышенными правами или от SYSTEM). */
+NTKERNELAPI BOOLEAN SeTokenIsAdmin(_In_ PACCESS_TOKEN Token);
 
 NTSTATUS
 DriverEntry(
@@ -136,6 +143,11 @@ KfUnload(
 
     DbgPrint("[KernelFlirt] Unloading driver\n");
 
+    /* Снять все точки останова, пока обработчик ещё жив: оставленный INT3
+     * в коде ядра после выгрузки = необработанное исключение = синий экран,
+     * в процессе — его падение. */
+    KfRemoveAllBreakpoints();
+
     /* Remove hooks before destroying device */
     KfNtQsiCleanup();
     KfDebugHookCleanup();
@@ -157,13 +169,36 @@ KfCreateClose(
     _In_ PIRP           Irp
 )
 {
+    PIO_STACK_LOCATION st = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS status = STATUS_SUCCESS;
+
     UNREFERENCED_PARAMETER(DeviceObject);
 
-    Irp->IoStatus.Status      = STATUS_SUCCESS;
+    /*
+     * Открывать устройство — только администратору или SYSTEM.
+     * IoCreateDevice даёт устройству права по умолчанию, а все IOCTL
+     * объявлены с FILE_ANY_ACCESS: без этой проверки любой пользователь
+     * без прав администратора мог читать и писать память ядра.
+     * (KfRelay и KfLoader и так работают только с правами администратора.)
+     */
+    if (st->MajorFunction == IRP_MJ_CREATE && Irp->RequestorMode == UserMode) {
+        BOOLEAN allowed = FALSE;
+        PIO_SECURITY_CONTEXT sc = st->Parameters.Create.SecurityContext;
+        if (sc != NULL && sc->AccessState != NULL) {
+            PSECURITY_SUBJECT_CONTEXT subj = &sc->AccessState->SubjectSecurityContext;
+            PACCESS_TOKEN token = subj->ClientToken ? subj->ClientToken : subj->PrimaryToken;
+            if (token != NULL && SeTokenIsAdmin(token))
+                allowed = TRUE;
+        }
+        if (!allowed)
+            status = STATUS_ACCESS_DENIED;
+    }
+
+    Irp->IoStatus.Status      = status;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
 
-    return STATUS_SUCCESS;
+    return status;
 }
 
 NTSTATUS

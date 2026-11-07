@@ -9,9 +9,11 @@ public class NetworkMonitorPlugin : IKernelFlirtPlugin
     public string Version     => "1.0.0";
 
     private NetworkPanel? _panel;
+    private IDebuggerApi? _api;
 
     public void Initialize(IDebuggerApi api)
     {
+        _api = api;
         _panel = new NetworkPanel(api);
         api.UI.AddToolPanel("Network Monitor", _panel);
         api.OnDebugEventFilter += OnFilter;
@@ -28,10 +30,18 @@ public class NetworkMonitorPlugin : IKernelFlirtPlugin
     private void OnDisconnected()
     {
         _panel?.Engine.Stop();
+        _panel?.ResetAfterStop();
     }
 
     public void Shutdown()
     {
+        // Unsubscribe, otherwise the host keeps calling the filter of an unloaded plugin
+        if (_api != null)
+        {
+            _api.OnDebugEventFilter -= OnFilter;
+            _api.OnDisconnected -= OnDisconnected;
+        }
         _panel?.Engine.Stop();
+        _panel = null;
     }
 }

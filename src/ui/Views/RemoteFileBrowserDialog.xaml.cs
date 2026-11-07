@@ -135,7 +135,8 @@ public partial class RemoteFileBrowserDialog : Window
         if (string.IsNullOrEmpty(_currentPath)) return;
         string parent = Path.GetDirectoryName(_currentPath.TrimEnd('\\')) ?? "";
         if (string.IsNullOrEmpty(parent)) return;
-        NavigateTo(parent + "\\");
+        // Для корня GetDirectoryName уже даёт "C:\" — без TrimEnd получалось "C:\\".
+        NavigateTo(parent.TrimEnd('\\') + "\\");
     }
 
     private void OnRefreshClick(object sender, RoutedEventArgs e)
@@ -348,6 +349,13 @@ public partial class RemoteFileBrowserDialog : Window
                     break;
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            // async void: без catch ошибка чтения локального файла (занят, нет
+            // доступа) уходила в необработанные исключения без сообщения.
+            MessageBox.Show($"Upload failed: {ex.Message}", "Error",
+                MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally
         {

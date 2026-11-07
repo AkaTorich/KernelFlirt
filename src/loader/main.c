@@ -6,10 +6,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <locale.h>
 #include <windows.h>
+#include <shellapi.h>
+
+#pragma comment(lib, "shell32.lib")
 
 /* Defined in service.c */
-int KfLoadDriver(const char *driverPath, const char *serviceName);
+int KfLoadDriver(const wchar_t *driverPath, const char *serviceName);
 int KfUnloadDriver(const char *serviceName);
 int KfQueryStatus(const char *serviceName);
 
@@ -30,26 +34,40 @@ static void PrintUsage(void)
     printf("  name: KernelFlirt\n");
 }
 
-static void GetDefaultDriverPath(char *buffer, size_t bufferSize)
+/* Wide on purpose: the A-version turns characters outside the ANSI code page
+   (Cyrillic folder on an English VM) into '?', and the default path then fails. */
+static void GetDefaultDriverPath(wchar_t *buffer, size_t bufferCount)
 {
-    char modulePath[MAX_PATH];
-    char *lastSlash;
+    wchar_t modulePath[MAX_PATH];
+    wchar_t *lastSlash;
 
-    GetModuleFileNameA(NULL, modulePath, MAX_PATH);
-    lastSlash = strrchr(modulePath, '\\');
+    GetModuleFileNameW(NULL, modulePath, MAX_PATH);
+    modulePath[MAX_PATH - 1] = L'\0';
+    lastSlash = wcsrchr(modulePath, L'\\');
     if (lastSlash) {
-        *(lastSlash + 1) = '\0';
+        *(lastSlash + 1) = L'\0';
     }
-    snprintf(buffer, bufferSize, "%sKernelFlirt.sys", modulePath);
+    _snwprintf(buffer, bufferCount - 1, L"%lsKernelFlirt.sys", modulePath);
+    buffer[bufferCount - 1] = L'\0';
 }
 
 int main(int argc, char *argv[])
 {
-    const char *command     = NULL;
-    const char *driverPath  = NULL;
-    const char *serviceName = "KernelFlirt";
-    char        defaultPath[MAX_PATH];
-    int         i;
+    const char    *command     = NULL;
+    const char    *driverPath  = NULL;
+    const wchar_t *driverPathW = NULL;
+    const char    *serviceName = "KernelFlirt";
+    wchar_t        defaultPath[MAX_PATH];
+    wchar_t        convPath[MAX_PATH];
+    wchar_t      **wargv;
+    int            wargc = 0;
+    int            i;
+
+    /* Wide strings (%ls) are converted to the console's OEM code page */
+    setlocale(LC_CTYPE, ".OCP");
+
+    /* Same command line, lossless: used for --path */
+    wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
 
     /* With no arguments, default to "load" — the common case.
      * Explicit commands (unload/status/info) still work. */
@@ -63,18 +81,25 @@ int main(int argc, char *argv[])
     for (i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--path") == 0 && i + 1 < argc) {
             driverPath = argv[++i];
+            if (wargv && wargc == argc) {
+                driverPathW = wargv[i];
+            } else {
+                MultiByteToWideChar(CP_ACP, 0, driverPath, -1, convPath, MAX_PATH);
+                convPath[MAX_PATH - 1] = L'\0';
+                driverPathW = convPath;
+            }
         } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
             serviceName = argv[++i];
         }
     }
 
     if (_stricmp(command, "load") == 0) {
-        if (!driverPath) {
-            GetDefaultDriverPath(defaultPath, sizeof(defaultPath));
-            driverPath = defaultPath;
+        if (!driverPathW) {
+            GetDefaultDriverPath(defaultPath, MAX_PATH);
+            driverPathW = defaultPath;
         }
 
-        printf("[*] Loading driver: %s\n", driverPath);
+        printf("[*] Loading driver: %ls\n", driverPathW);
         printf("[*] Service name:   %s\n", serviceName);
 
         /* Check environment */
@@ -84,7 +109,7 @@ int main(int argc, char *argv[])
             printf("[!] Run: bcdedit /set testsigning on\n");
         }
 
-        return KfLoadDriver(driverPath, serviceName);
+        return KfLoadDriver(driverPathW, serviceName);
 
     } else if (_stricmp(command, "unload") == 0) {
         printf("[*] Unloading driver: %s\n", serviceName);

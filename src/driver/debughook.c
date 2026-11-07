@@ -179,6 +179,17 @@ static BOOLEAN KfDebugHandler(
     IN PEXCEPTION_RECORD ExceptionRecord, IN PCONTEXT ContextRecord,
     IN KPROCESSOR_MODE PreviousMode, IN BOOLEAN SecondChance);
 static void KfCancelWaitIrp(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+static NTSTATUS KfPatchBytesEx(PVOID dest, const void *src, SIZE_T size, BOOLEAN verbose);
+
+/* Тихая запись: без DbgPrint. Используется в обработчике исключений и при
+ * восстановлении KdDebuggerEnabled. DbgPrint здесь вреден вдвойне:
+ *  - по наблюдению автора, вызов DbgPrint без подключённого отладчика
+ *    сбрасывает KdDebuggerEnabled — то есть «восстановление» флага само
+ *    его снова сбрасывало;
+ *  - если точка ядра стоит в самом DbgPrint (или в том, что он вызывает),
+ *    сообщение «VERIFIED» после повторной установки 0xCC попадает в свою
+ *    же точку прямо внутри обработчика — поток зависает. */
+#define KfPatchBytesQuiet(d, s, n)  KfPatchBytesEx((d), (s), (n), FALSE)
 
 /* ------------------------------------------------------------------ */
 /* MDL-based byte write (works in current process context)             */
@@ -195,12 +206,16 @@ static void KfCancelWaitIrp(PDEVICE_OBJECT DeviceObject, PIRP Irp);
  */
 static NTSTATUS KfWriteByteInContext(ULONG64 address, UCHAR byte)
 {
-    /* Kernel address — use MDL-remap path */
-    if (address >= 0xFFFF800000000000ULL) {
-        return KfPatchBytes((PVOID)(ULONG_PTR)address, &byte, 1);
+    /* Kernel address — use MDL-remap path.
+     * IoAllocateMdl/MmProbeAndLockPages/MmMapLockedPages допустимы только
+     * до DISPATCH_LEVEL. Точка в коде ядра, исполняемом на более высоком
+     * IRQL (обработчики прерываний), раньше приводила к синему экрану —
+     * там пишем тем же способом через CR0.WP, что и для адресов пользователя. */
+    if (address >= 0xFFFF800000000000ULL && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+        return KfPatchBytesQuiet((PVOID)(ULONG_PTR)address, &byte, 1);
     }
 
-    /* Usermode address — CR0.WP trick (safe at any IRQL) */
+    /* Usermode address (or kernel above DISPATCH) — CR0.WP trick (safe at any IRQL) */
     {
         ULONG64 cr0;
 
@@ -239,24 +254,24 @@ static NTSTATUS KfWriteByteInContext(ULONG64 address, UCHAR byte)
 /* stays read-only. No PTE/CR0 manipulation needed.                    */
 /* ------------------------------------------------------------------ */
 
-NTSTATUS KfPatchBytes(PVOID dest, const void *src, SIZE_T size)
+static NTSTATUS KfPatchBytesEx(PVOID dest, const void *src, SIZE_T size, BOOLEAN verbose)
 {
     PMDL    mdl = NULL;
     PVOID   mapped = NULL;
     NTSTATUS status;
     SIZE_T  i;
 
-    DbgPrint("[KernelFlirt] KfPatchBytes(MDL): dest=%p size=%llu\n", dest, (ULONG64)size);
+    if (verbose) DbgPrint("[KernelFlirt] KfPatchBytes(MDL): dest=%p size=%llu\n", dest, (ULONG64)size);
 
     if (!MmIsAddressValid(dest) || !MmIsAddressValid((PUCHAR)dest + size - 1)) {
-        DbgPrint("[KernelFlirt] KfPatchBytes: dest pages not valid\n");
+        if (verbose) DbgPrint("[KernelFlirt] KfPatchBytes: dest pages not valid\n");
         return STATUS_ACCESS_VIOLATION;
     }
 
     /* Allocate MDL for the target region */
     mdl = IoAllocateMdl(dest, (ULONG)size, FALSE, FALSE, NULL);
     if (!mdl) {
-        DbgPrint("[KernelFlirt] KfPatchBytes: IoAllocateMdl failed\n");
+        if (verbose) DbgPrint("[KernelFlirt] KfPatchBytes: IoAllocateMdl failed\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -266,7 +281,7 @@ NTSTATUS KfPatchBytes(PVOID dest, const void *src, SIZE_T size)
         MmProbeAndLockPages(mdl, KernelMode, IoReadAccess);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         status = GetExceptionCode();
-        DbgPrint("[KernelFlirt] KfPatchBytes: MmProbeAndLockPages failed 0x%08X\n", status);
+        if (verbose) DbgPrint("[KernelFlirt] KfPatchBytes: MmProbeAndLockPages failed 0x%08X\n", status);
         IoFreeMdl(mdl);
         return status;
     }
@@ -275,18 +290,18 @@ NTSTATUS KfPatchBytes(PVOID dest, const void *src, SIZE_T size)
     mapped = MmMapLockedPagesSpecifyCache(
         mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
     if (!mapped) {
-        DbgPrint("[KernelFlirt] KfPatchBytes: MmMapLockedPages failed\n");
+        if (verbose) DbgPrint("[KernelFlirt] KfPatchBytes: MmMapLockedPages failed\n");
         MmUnlockPages(mdl);
         IoFreeMdl(mdl);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    DbgPrint("[KernelFlirt] KfPatchBytes: mapped %p -> %p\n", dest, mapped);
+    if (verbose) DbgPrint("[KernelFlirt] KfPatchBytes: mapped %p -> %p\n", dest, mapped);
 
     /* Make the new mapping writable */
     status = MmProtectMdlSystemAddress(mdl, PAGE_EXECUTE_READWRITE);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("[KernelFlirt] KfPatchBytes: MmProtectMdlSystemAddress failed 0x%08X\n", status);
+        if (verbose) DbgPrint("[KernelFlirt] KfPatchBytes: MmProtectMdlSystemAddress failed 0x%08X\n", status);
         MmUnmapLockedPages(mapped, mdl);
         MmUnlockPages(mdl);
         IoFreeMdl(mdl);
@@ -311,16 +326,22 @@ NTSTATUS KfPatchBytes(PVOID dest, const void *src, SIZE_T size)
             }
         }
         if (match) {
-            DbgPrint("[KernelFlirt] KfPatchBytes(MDL): VERIFIED %llu bytes at %p OK\n",
+            if (verbose) DbgPrint("[KernelFlirt] KfPatchBytes(MDL): VERIFIED %llu bytes at %p OK\n",
                      (ULONG64)size, dest);
         } else {
-            DbgPrint("[KernelFlirt] KfPatchBytes(MDL): WRITE FAILED — readback mismatch at byte %llu! (got 0x%02X, expected 0x%02X)\n",
+            if (verbose) DbgPrint("[KernelFlirt] KfPatchBytes(MDL): WRITE FAILED — readback mismatch at byte %llu! (got 0x%02X, expected 0x%02X)\n",
                      (ULONG64)i, ((UCHAR *)dest)[i], ((const UCHAR *)src)[i]);
             return STATUS_UNSUCCESSFUL;
         }
     }
     return STATUS_SUCCESS;
 }
+
+NTSTATUS KfPatchBytes(PVOID dest, const void *src, SIZE_T size)
+{
+    return KfPatchBytesEx(dest, src, size, TRUE);
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Find ntoskrnl base by scanning backward from a known export         */
@@ -835,6 +856,7 @@ static void KfReportAndBlock(
 {
     KIRQL   oldIrql;
     PIRP    irpToComplete = NULL;
+    KF_DEBUG_EVENT evt;   /* своя копия: g_DebugEvent может перезаписать другой поток */
 
     /*
      * Sync ContextRecord->Rip back to TrapFrame so that ReadRegisters
@@ -846,9 +868,11 @@ static void KfReportAndBlock(
         *(ULONG64 *)((UCHAR *)TrapFrame + 0x178) = ContextRecord->EFlags;
     }
 
+    KfFillDebugEvent(&evt, ExceptionRecord, ContextRecord, PreviousMode);
+
     KeAcquireSpinLock(&g_DbgLock, &oldIrql);
 
-    KfFillDebugEvent(&g_DebugEvent, ExceptionRecord, ContextRecord, PreviousMode);
+    RtlCopyMemory(&g_DebugEvent, &evt, sizeof(evt));
 
     if (g_WaitIrp != NULL) {
         irpToComplete = g_WaitIrp;
@@ -875,7 +899,7 @@ static void KfReportAndBlock(
     KeReleaseSpinLock(&g_DbgLock, oldIrql);
 
     if (irpToComplete)
-        KfCompleteWaitIrp(irpToComplete, &g_DebugEvent);
+        KfCompleteWaitIrp(irpToComplete, &evt);
 
     /* Block until ContinueDebugEvent.
      * Use timeout + backup flag to work around rare event signal loss.
@@ -924,6 +948,20 @@ static void KfReportAndBlock(
     KeAcquireSpinLock(&g_DbgLock, &oldIrql);
     g_ThreadBlocked = FALSE;
     KeReleaseSpinLock(&g_DbgLock, oldIrql);
+
+    /*
+     * Пока поток стоял, RIP/RSP могли поменять через IOCTL_KF_WRITE_RIP или
+     * WRITE_REGISTERS — они пишут прямо в KTRAP_FRAME. Но после возврата
+     * TRUE ядро переносит в кадр ContextRecord, и правка терялась (так не
+     * работали перехваты AntiDebug с пропуском вызова). Берём новые значения
+     * из кадра в ContextRecord.
+     */
+    if (TrapFrame != NULL) {
+        ULONG64 tfRip = *(ULONG64 *)((UCHAR *)TrapFrame + 0x168);
+        ULONG64 tfRsp = *(ULONG64 *)((UCHAR *)TrapFrame + 0x180);
+        if (tfRip != ContextRecord->Rip) ContextRecord->Rip = tfRip;
+        if (tfRsp != ContextRecord->Rsp) ContextRecord->Rsp = tfRsp;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -963,6 +1001,68 @@ static BOOLEAN KfDebugHandler(
         g_LastTargetCode = ExceptionRecord->ExceptionCode;
     } else {
         g_LastNonTargetPid = currentPid;
+    }
+
+    /*
+     * Служебные вызовы отладчика ядра (int 2D): DbgPrint, загрузка и выгрузка
+     * символов при загрузке/выгрузке ЛЮБОГО драйвера, командная строка.
+     * Они приходят как STATUS_BREAKPOINT с кодом службы в
+     * ExceptionInformation[0]. Раньше их обрабатывал KdpStub, который мы
+     * заменили: он просто пропускал int3 после int 2D и возвращал TRUE.
+     * Наш обработчик принимал их за остановку в коде ядра и ждал команды
+     * окна отладчика — без окна вечно. Из-за этого при включённом перехвате
+     * зависали выгрузка драйверов (sc stop), их загрузка и DbgPrint.
+     * Делаем то же, что KdpStub.
+     */
+    if (ExceptionRecord->ExceptionCode == STATUS_BREAKPOINT &&
+        ExceptionRecord->NumberParameters >= 1) {
+        ULONG_PTR service = ExceptionRecord->ExceptionInformation[0];
+        if (service == 1 /* BREAKPOINT_PRINT */ ||
+            service == 3 /* BREAKPOINT_LOAD_SYMBOLS */ ||
+            service == 4 /* BREAKPOINT_UNLOAD_SYMBOLS */ ||
+            service == 5 /* BREAKPOINT_COMMAND_STRING */) {
+            ContextRecord->Rip += 1;
+            return TRUE;
+        }
+    }
+
+    /*
+     * Исключение в коде ядра выше DISPATCH_LEVEL (обработчики прерываний).
+     * Здесь нельзя ни брать KeAcquireSpinLock (понижение IRQL = синий экран
+     * IRQL_NOT_GREATER_OR_EQUAL), ни завершать IRP, ни ждать продолжения.
+     * Свою точку проходим прозрачно (как для чужого процесса): вернуть
+     * исходный байт, шаг по TF, на следующем шаге поставить 0xCC обратно.
+     */
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        if (ExceptionRecord->ExceptionCode == STATUS_BREAKPOINT) {
+            UCHAR hOrig;
+            if (KfFindAnySwBpOrigByte(excAddr, &hOrig)) {
+                int hi, hslot = -1;
+                for (hi = 0; hi < MAX_TRANSPARENT; hi++) {
+                    if (!g_Transparent[hi].Active) { hslot = hi; break; }
+                }
+                KfWriteByteInContext(excAddr, hOrig);
+                ContextRecord->Rip = excAddr;
+                if (hslot >= 0) {
+                    ContextRecord->EFlags |= 0x100UL;
+                    g_Transparent[hslot].Tid    = currentTid;
+                    g_Transparent[hslot].Addr   = excAddr;
+                    g_Transparent[hslot].Active = TRUE;
+                }
+                return TRUE;
+            }
+        } else if (ExceptionRecord->ExceptionCode == STATUS_SINGLE_STEP) {
+            int hi;
+            for (hi = 0; hi < MAX_TRANSPARENT; hi++) {
+                if (g_Transparent[hi].Active && g_Transparent[hi].Tid == currentTid) {
+                    g_Transparent[hi].Active = FALSE;
+                    KfWriteByteInContext(g_Transparent[hi].Addr, 0xCC);
+                    ContextRecord->EFlags &= ~0x100UL;
+                    return TRUE;
+                }
+            }
+        }
+        return FALSE;
     }
 
     /* Only handle BP, SingleStep, GuardPage, and AV for target process (user-mode) */
@@ -1208,6 +1308,25 @@ static BOOLEAN KfDebugHandler(
             /* Report to UI and block */
             KfReportAndBlock(TrapFrame, ExceptionRecord, ContextRecord, PreviousMode);
 
+            /* Подмена RIP/RSP из ContinueDebugEvent — как в остальных путях
+             * (раньше на программной точке она не применялась). */
+            if (g_ContinueFlags & KF_CONT_SET_RIP) ContextRecord->Rip = g_ContinueNewRip;
+            if (g_ContinueFlags & KF_CONT_SET_RSP) ContextRecord->Rsp = g_ContinueNewRsp;
+            g_ContinueFlags = 0;
+
+            /* RIP увели с точки: INT3 не исполняется, переступать его не нужно,
+             * точка остаётся взведённой. */
+            if (ContextRecord->Rip != bpAddr) {
+                if (g_ContinueMode == KF_CONTINUE_STEP_INTO)
+                    ContextRecord->EFlags |= 0x100UL;
+                if (TrapFrame != NULL) {
+                    *(ULONG64 *)((UCHAR *)TrapFrame + 0x168) = ContextRecord->Rip;
+                    *(ULONG64 *)((UCHAR *)TrapFrame + 0x178) = ContextRecord->EFlags;
+                    *(ULONG64 *)((UCHAR *)TrapFrame + 0x180) = ContextRecord->Rsp;
+                }
+                return TRUE;
+            }
+
             /*
              * Back from UI continue. Check continue mode:
              *   STEP_PAST / STEP_INTO: restore byte, set TF, prepare re-arm
@@ -1294,7 +1413,29 @@ static BOOLEAN KfDebugHandler(
         return FALSE;
 
 report_to_ui:
-    KfReportAndBlock(TrapFrame, ExceptionRecord, ContextRecord, PreviousMode);
+    {
+        /* Аппаратная точка НА ИСПОЛНЕНИЕ — это ошибка-ловушка: процессор
+         * останавливается ДО команды. Без флага RF (бит 16 EFLAGS) поток
+         * после «Run» снова упирается в ту же точку — бесконечный цикл.
+         * Определяем это до KfReportAndBlock: он обнуляет Dr6. */
+        BOOLEAN hwExecHit = FALSE;
+        if (ExceptionRecord->ExceptionCode == STATUS_SINGLE_STEP &&
+            !(ContextRecord->Dr6 & (1ULL << 14))) {
+            int s;
+            for (s = 0; s < 4; s++) {
+                if ((ContextRecord->Dr6 & (1ULL << s)) &&
+                    ((ContextRecord->Dr7 >> (16 + s * 4)) & 0x3) == 0) {
+                    hwExecHit = TRUE;
+                    break;
+                }
+            }
+        }
+
+        KfReportAndBlock(TrapFrame, ExceptionRecord, ContextRecord, PreviousMode);
+
+        if (hwExecHit)
+            ContextRecord->EFlags |= 0x10000UL;   /* RF */
+    }
 
     /* Apply pending RIP/RSP override (for IAT tracing) */
     if (g_ContinueFlags & KF_CONT_SET_RIP) {
@@ -1676,11 +1817,11 @@ NTSTATUS KfInstallDebugHook(void)
      */
     if (g_pKdDebuggerEnabled && *g_pKdDebuggerEnabled != TRUE) {
         BOOLEAN val = TRUE;
-        KfPatchBytes(g_pKdDebuggerEnabled, &val, sizeof(BOOLEAN));
+        KfPatchBytesQuiet(g_pKdDebuggerEnabled, &val, sizeof(BOOLEAN));
     }
     if (g_pKdDebuggerNotPresent && *g_pKdDebuggerNotPresent != FALSE) {
         BOOLEAN val = FALSE;
-        KfPatchBytes(g_pKdDebuggerNotPresent, &val, sizeof(BOOLEAN));
+        KfPatchBytesQuiet(g_pKdDebuggerNotPresent, &val, sizeof(BOOLEAN));
     }
 
     return STATUS_SUCCESS;
@@ -1883,11 +2024,11 @@ void KfReassertDebugFlags(void)
         return;
     if (g_pKdDebuggerEnabled && *g_pKdDebuggerEnabled != TRUE) {
         BOOLEAN val = TRUE;
-        KfPatchBytes(g_pKdDebuggerEnabled, &val, sizeof(BOOLEAN));
+        KfPatchBytesQuiet(g_pKdDebuggerEnabled, &val, sizeof(BOOLEAN));
     }
     if (g_pKdDebuggerNotPresent && *g_pKdDebuggerNotPresent != FALSE) {
         BOOLEAN val = FALSE;
-        KfPatchBytes(g_pKdDebuggerNotPresent, &val, sizeof(BOOLEAN));
+        KfPatchBytesQuiet(g_pKdDebuggerNotPresent, &val, sizeof(BOOLEAN));
     }
 
     /* Spoof SharedUserData: zero KdDebuggerEnabled in KUSER_SHARED_DATA
@@ -1898,7 +2039,7 @@ void KfReassertDebugFlags(void)
         PUCHAR pSudKdDbg = ksud + 0x2D4;
         if (*(volatile UCHAR *)pSudKdDbg != 0) {
             BOOLEAN val = FALSE;
-            KfPatchBytes((PVOID)pSudKdDbg, &val, sizeof(BOOLEAN));
+            KfPatchBytesQuiet((PVOID)pSudKdDbg, &val, sizeof(BOOLEAN));
         }
     }
 }
@@ -1991,19 +2132,21 @@ NTSTATUS KfWaitDebugEvent(PIRP Irp, PIO_STACK_LOCATION IoStack)
      */
     if (g_pKdDebuggerEnabled && *g_pKdDebuggerEnabled != TRUE) {
         BOOLEAN val = TRUE;
-        KfPatchBytes(g_pKdDebuggerEnabled, &val, sizeof(BOOLEAN));
+        KfPatchBytesQuiet(g_pKdDebuggerEnabled, &val, sizeof(BOOLEAN));
     }
     if (g_pKdDebuggerNotPresent && *g_pKdDebuggerNotPresent != FALSE) {
         BOOLEAN val = FALSE;
-        KfPatchBytes(g_pKdDebuggerNotPresent, &val, sizeof(BOOLEAN));
+        KfPatchBytesQuiet(g_pKdDebuggerNotPresent, &val, sizeof(BOOLEAN));
     }
 
     KeAcquireSpinLock(&g_DbgLock, &oldIrql);
 
     if (g_EventPending) {
+        KF_DEBUG_EVENT evt;
         g_EventPending = FALSE;
+        RtlCopyMemory(&evt, &g_DebugEvent, sizeof(evt));  /* под блокировкой */
         KeReleaseSpinLock(&g_DbgLock, oldIrql);
-        KfCompleteWaitIrp(Irp, &g_DebugEvent);
+        KfCompleteWaitIrp(Irp, &evt);
         return STATUS_SUCCESS;
     }
 
@@ -2017,6 +2160,18 @@ NTSTATUS KfWaitDebugEvent(PIRP Irp, PIO_STACK_LOCATION IoStack)
 
     IoMarkIrpPending(Irp);
     IoSetCancelRoutine(Irp, KfCancelWaitIrp);
+
+    /* IRP могли отменить ещё до установки процедуры отмены (поток
+     * ретранслятора закрывается). Тогда её никто не вызовет, и запрос
+     * висел бы вечно — процесс ретранслятора нельзя было бы завершить. */
+    if (Irp->Cancel && IoSetCancelRoutine(Irp, NULL) != NULL) {
+        KeReleaseSpinLock(&g_DbgLock, oldIrql);
+        Irp->IoStatus.Information = 0;
+        Irp->IoStatus.Status = STATUS_CANCELLED;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_PENDING;
+    }
+
     g_WaitIrp = Irp;
 
     KeReleaseSpinLock(&g_DbgLock, oldIrql);
@@ -2051,11 +2206,11 @@ NTSTATUS KfContinueDebugEvent(PIRP Irp, PIO_STACK_LOCATION IoStack)
      */
     if (g_pKdDebuggerEnabled && *g_pKdDebuggerEnabled != TRUE) {
         BOOLEAN val = TRUE;
-        KfPatchBytes(g_pKdDebuggerEnabled, &val, sizeof(BOOLEAN));
+        KfPatchBytesQuiet(g_pKdDebuggerEnabled, &val, sizeof(BOOLEAN));
     }
     if (g_pKdDebuggerNotPresent && *g_pKdDebuggerNotPresent != FALSE) {
         BOOLEAN val = FALSE;
-        KfPatchBytes(g_pKdDebuggerNotPresent, &val, sizeof(BOOLEAN));
+        KfPatchBytesQuiet(g_pKdDebuggerNotPresent, &val, sizeof(BOOLEAN));
     }
 
     /* Set mode and pending RIP/RSP BEFORE signaling (handler reads after wake) */

@@ -296,8 +296,10 @@ public class CommandConsole
             var addr = ParseExpr(t, ref i);
             if (i >= t.Count || t[i].Kind != TT.RBrack) throw new InvalidOperationException("missing ]");
             i++;
-            // Dereference 8 bytes at addr
-            return _vm.ReadQwordAt(addr);
+            // Dereference pointer-size at addr: в 32-битном процессе указатель 4 байта,
+            // иначе [esp] возвращал соседнее двойное слово в старших 32 битах.
+            ulong q = _vm.ReadQwordAt(addr);
+            return _vm.Is32Bit ? (q & 0xFFFFFFFFUL) : q;
         }
         if (tok.Kind == TT.Num) { i++; return tok.Num; }
         if (tok.Kind == TT.Reg)

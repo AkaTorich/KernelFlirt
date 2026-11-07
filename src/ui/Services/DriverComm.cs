@@ -19,6 +19,7 @@ public class DriverComm : IDisposable
     private const int DefaultRelayPort = 31337;
 
     private SafeFileHandle? _handle;
+    private SafeFileHandle? _dbgHandle; // local mode: separate handle for WAIT/CONTINUE debug events
     private TcpClient? _tcpClient;
     private NetworkStream? _netStream;
     private readonly object _remoteLock = new();
@@ -298,7 +299,7 @@ public class DriverComm : IDisposable
         public ulong ImageBase;
         public ulong EntryPointAddress;
         public fixed byte EntryOriginalBytes[2];
-        public byte  EntryPatchBytes;   // 0 = not patched, 1 = CC (64-bit), 2 = EB FE (32-bit)
+        public byte  EntryPatchBytes;   // 0 = not patched, 2 = EB FE (relay always patches a spin loop)
         public byte  EntryIs32Bit;
         public uint  Reserved;
     }
@@ -393,6 +394,7 @@ public class DriverComm : IDisposable
     private const uint GENERIC_READ = 0x80000000;
     private const uint GENERIC_WRITE = 0x40000000;
     private const uint OPEN_EXISTING = 3;
+    private const uint FILE_SHARE_READ_WRITE = 0x1 | 0x2; // FILE_SHARE_READ | FILE_SHARE_WRITE
 
     #endregion
 
@@ -448,10 +450,22 @@ public class DriverComm : IDisposable
     /// <summary>Connect to local driver via DeviceIoControl.</summary>
     public bool Connect()
     {
+        // Закрыть прежнее подключение (локальное или к ретранслятору), иначе
+        // старые сокеты/дескриптор остаются открытыми и ретранслятор держит
+        // прежний сеанс, не принимая новый.
+        Disconnect();
         _isRemote = false;
-        _handle = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, 0,
+        _handle = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ_WRITE,
                               IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-        return IsConnected;
+        if (!IsConnected) return false;
+        // Отдельный хендл для WAIT/CONTINUE (как в src/cli/KfClient.cs): хендл открыт
+        // без FILE_FLAG_OVERLAPPED, синхронные запросы на одном хендле Windows
+        // выполняет строго по одному — висящий WAIT_DEBUG_EVENT блокировал бы все
+        // команды до первого события.
+        _dbgHandle = CreateFileW(DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ_WRITE,
+                                 IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+        if (_dbgHandle.IsInvalid) { _dbgHandle.Dispose(); _dbgHandle = null; }
+        return true;
     }
 
     /// <summary>Close all connections without marking as disposed (allows reconnect).</summary>
@@ -459,6 +473,8 @@ public class DriverComm : IDisposable
     {
         _handle?.Dispose();
         _handle = null;
+        _dbgHandle?.Dispose();
+        _dbgHandle = null;
         _netStream = null;
         _tcpClient?.Dispose();
         _tcpClient = null;
@@ -471,6 +487,10 @@ public class DriverComm : IDisposable
     /// <summary>Connect to remote relay agent via TCP (dual-channel: cmd + dbg).</summary>
     public bool ConnectRemote(string host, int port = DefaultRelayPort)
     {
+        // Повторное подключение (например, после неудачного Ping) без закрытия
+        // прежней пары сокетов оставляло старый сеанс в ретрансляторе живым —
+        // он обслуживает одну пару за раз, и новое подключение висело в очереди.
+        Disconnect();
         try
         {
             _isRemote = true;
@@ -482,7 +502,10 @@ public class DriverComm : IDisposable
             _tcpClient.NoDelay = true;
             _tcpClient.Connect(host, port);
             _netStream = _tcpClient.GetStream();
-            _netStream.ReadTimeout = 30000;  // 30s timeout for CMD channel
+            // Ретранслятор сам может ждать до 30 с (STOP_SERVICE), поэтому
+            // таймаут чтения должен быть заметно больше: истёкший таймаут
+            // рассинхронизирует канал (см. DropRemoteChannels).
+            _netStream.ReadTimeout = 60000;
 
             // Connection 2: DBG channel (WAIT_DEBUG_EVENT / CONTINUE_DEBUG_EVENT)
             _dbgTcpClient = new TcpClient();
@@ -519,9 +542,12 @@ public class DriverComm : IDisposable
             return SendIoctlLocal(ioctlCode, inputData, maxOutputSize);
     }
 
-    private (bool success, byte[]? output) SendIoctlLocal(uint ioctlCode, byte[]? inputData, int maxOutputSize)
+    private (bool success, byte[]? output) SendIoctlLocal(uint ioctlCode, byte[]? inputData, int maxOutputSize,
+        SafeFileHandle? handle = null)
     {
         if (!IsConnected) return (false, null);
+        handle ??= _handle;
+        if (handle == null || handle.IsInvalid || handle.IsClosed) return (false, null);
 
         var inPtr = IntPtr.Zero;
         var outPtr = IntPtr.Zero;
@@ -538,7 +564,7 @@ public class DriverComm : IDisposable
             if (maxOutputSize > 0)
                 outPtr = Marshal.AllocHGlobal(maxOutputSize);
 
-            if (DeviceIoControl(_handle!, ioctlCode, inPtr, inSize,
+            if (DeviceIoControl(handle, ioctlCode, inPtr, inSize,
                     outPtr, (uint)maxOutputSize, out var bytesReturned, IntPtr.Zero))
             {
                 byte[]? output = null;
@@ -567,6 +593,7 @@ public class DriverComm : IDisposable
             try
             {
                 var stream = _netStream;
+                if (stream == null) return (false, null);
                 uint inputSize = (uint)(inputData?.Length ?? 0);
 
                 // Send: [ioctl_code:4][input_size:4][input_data]
@@ -593,11 +620,33 @@ public class DriverComm : IDisposable
 
                 return (success != 0, output);
             }
-            catch
+            catch (Exception ex)
             {
+                // Запрос ушёл (или ушёл частично), а ответ не прочитан целиком.
+                // Ретранслятор выполняет команды пулом потоков и шлёт ответы без
+                // номера запроса, поэтому опоздавший ответ был бы прочитан как
+                // ответ на следующую команду (регистры вместо памяти и т. п.).
+                // Восстановить порядок нельзя — закрываем сеанс.
+                System.Diagnostics.Debug.WriteLine($"[DriverComm] CMD IOCTL 0x{ioctlCode:X8} exception: {ex.Message} — channel dropped");
+                DropRemoteChannels();
                 return (false, null);
             }
         }
+    }
+
+    /// <summary>
+    /// Закрыть оба TCP-канала после сбоя обмена на командном канале
+    /// (вызывается под _remoteLock). Флаг _isRemote не трогаем: IsConnected
+    /// станет false, а новые запросы будут сразу возвращать неудачу.
+    /// </summary>
+    private void DropRemoteChannels()
+    {
+        try { _tcpClient?.Dispose(); } catch { }
+        _tcpClient = null;
+        _netStream = null;
+        try { _dbgTcpClient?.Dispose(); } catch { }
+        _dbgTcpClient = null;
+        _dbgNetStream = null;
     }
 
     /// <summary>
@@ -645,8 +694,8 @@ public class DriverComm : IDisposable
         }
         else
         {
-            // Local mode: just use the normal IOCTL path
-            return SendIoctlLocal(ioctlCode, inputData, maxOutputSize);
+            // Local mode: dedicated debug handle (falls back to the command handle)
+            return SendIoctlLocal(ioctlCode, inputData, maxOutputSize, _dbgHandle);
         }
     }
 
@@ -1045,6 +1094,9 @@ public class DriverComm : IDisposable
         var (ok, data) = SendIoctlDbg(IOCTL_KF_WAIT_DEBUG_EVENT, null, Marshal.SizeOf<KF_DEBUG_EVENT>());
         System.Diagnostics.Debug.WriteLine($"[DriverComm] WaitDebugEvent: ok={ok} data={(data != null ? $"{data.Length}b" : "null")}");
         if (!ok || data == null) return null;
+        // Короткий ответ (другая версия драйвера/обрыв) — BytesToStruct бросил бы
+        // ArgumentException прямо в цикл ожидания событий.
+        if (data.Length < Marshal.SizeOf<KF_DEBUG_EVENT>()) return null;
 
         var ev = BytesToStruct<KF_DEBUG_EVENT>(data);
         return new DebugEvent
@@ -1334,8 +1386,8 @@ public class DriverComm : IDisposable
 
     /// <summary>
     /// Full result of CreateRemoteProcess: also returns the relay-patched entry
-    /// point address + the original bytes (1 for 64-bit INT3 patch, 2 for 32-bit
-    /// EB FE spin-loop patch) so the UI can restore them after the target
+    /// point address + the original 2 bytes (relay always patches an EB FE
+    /// spin loop, for both 32- and 64-bit) so the UI can restore them after the target
     /// reaches entry.
     /// </summary>
     public unsafe (uint pid, uint tid, ulong imageBase, ulong entryAddr,
@@ -1364,7 +1416,7 @@ public class DriverComm : IDisposable
         int nameLen = 0;
         while (nameLen < KF_MAX_SERVICE_NAME && nameLen < data.Length && data[nameLen] != 0)
             nameLen++;
-        string name = System.Text.Encoding.ASCII.GetString(data, 0, nameLen);
+        string name = System.Text.Encoding.Latin1.GetString(data, 0, nameLen);
 
         var result = BytesToStruct<KF_LOAD_DRIVER_OUT>(data);
         return (name, result.EntryPointRva, result.OriginalByte);
@@ -1372,14 +1424,14 @@ public class DriverComm : IDisposable
 
     public bool StartRemoteDriver(string serviceName)
     {
-        byte[] input = System.Text.Encoding.ASCII.GetBytes(serviceName + "\0");
+        byte[] input = System.Text.Encoding.Latin1.GetBytes(serviceName + "\0");
         var (ok, _) = SendIoctl(IOCTL_KF_START_DRIVER, input, 0);
         return ok;
     }
 
     public bool UnloadRemoteDriver(string serviceName)
     {
-        byte[] input = System.Text.Encoding.ASCII.GetBytes(serviceName + "\0");
+        byte[] input = System.Text.Encoding.Latin1.GetBytes(serviceName + "\0");
         var (ok, _) = SendIoctl(IOCTL_KF_UNLOAD_DRIVER, input, 0);
         return ok;
     }
@@ -1405,6 +1457,13 @@ public class DriverComm : IDisposable
     /// <summary>Write a chunk to a remote file. Returns bytes written, 0 on failure.</summary>
     public uint WriteRemoteFileChunk(string path, byte[] data, bool append)
     {
+        var (ok, written) = WriteRemoteFileChunkEx(path, data, append);
+        return ok ? written : 0;
+    }
+
+    /// <summary>Same as WriteRemoteFileChunk, but distinguishes failure from a 0-byte write.</summary>
+    private (bool ok, uint written) WriteRemoteFileChunkEx(string path, byte[] data, bool append)
+    {
         byte[] pathBytes = System.Text.Encoding.Unicode.GetBytes(path + "\0");
         uint flags = append ? 1u : 0u;
         uint dataLen = (uint)data.Length;
@@ -1416,8 +1475,8 @@ public class DriverComm : IDisposable
         Array.Copy(data, 0, input, pathBytes.Length + 8, data.Length);
 
         var (ok, result) = SendIoctl(IOCTL_KF_WRITE_FILE, input, 4);
-        if (!ok || result == null || result.Length < 4) return 0;
-        return BitConverter.ToUInt32(result, 0);
+        if (!ok || result == null || result.Length < 4) return (false, 0);
+        return (true, BitConverter.ToUInt32(result, 0));
     }
 
     public bool DeleteRemotePath(string path)
@@ -1473,6 +1532,14 @@ public class DriverComm : IDisposable
         byte[] buf = new byte[FILE_CHUNK_SIZE];
         long sent = 0;
         bool first = true;
+        if (totalSize == 0)
+        {
+            // Пустой файл: цикл ниже сразу выходит по read == 0 и файл на ВМ
+            // не создавался вовсе, хотя загрузка считалась успешной.
+            var (ok, _) = WriteRemoteFileChunkEx(remotePath, [], false);
+            if (ok) progress?.Invoke(0, 0);
+            return ok;
+        }
         while (!ct.IsCancellationRequested)
         {
             int read = fs.Read(buf, 0, buf.Length);
@@ -1491,14 +1558,14 @@ public class DriverComm : IDisposable
 
     public bool StopService(string serviceName)
     {
-        byte[] input = System.Text.Encoding.ASCII.GetBytes(serviceName + "\0");
+        byte[] input = System.Text.Encoding.Latin1.GetBytes(serviceName + "\0");
         var (ok, _) = SendIoctl(IOCTL_KF_STOP_SERVICE, input, 0);
         return ok;
     }
 
     public (bool ok, uint pid, uint entryRva, byte[] originalBytes) StartService(string serviceName)
     {
-        byte[] input = System.Text.Encoding.ASCII.GetBytes(serviceName + "\0");
+        byte[] input = System.Text.Encoding.Latin1.GetBytes(serviceName + "\0");
         var (ok, data) = SendIoctl(IOCTL_KF_START_SERVICE, input, Marshal.SizeOf<KF_START_SERVICE_OUT>());
         if (!ok || data == null) return (ok, 0, 0, Array.Empty<byte>());
         try
@@ -1512,7 +1579,7 @@ public class DriverComm : IDisposable
 
     public (uint pid, uint state, string binaryPath) QueryServiceInfo(string serviceName)
     {
-        byte[] input = System.Text.Encoding.ASCII.GetBytes(serviceName + "\0");
+        byte[] input = System.Text.Encoding.Latin1.GetBytes(serviceName + "\0");
         var (ok, data) = SendIoctl(IOCTL_KF_QUERY_SERVICE_PID, input, Marshal.SizeOf<KF_SERVICE_INFO_OUT>());
         if (!ok || data == null) return (0, 0, "");
         var result = BytesToStruct<KF_SERVICE_INFO_OUT>(data);
@@ -1528,6 +1595,7 @@ public class DriverComm : IDisposable
         if (!_disposed)
         {
             _handle?.Dispose();
+            _dbgHandle?.Dispose();
             _netStream?.Dispose();
             _tcpClient?.Dispose();
             _dbgNetStream?.Dispose();

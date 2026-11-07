@@ -161,12 +161,26 @@ KfEnumModules(
     KeStackAttachProcess(process, &apcState);
 
     __try {
+        /*
+         * PEB и список загрузчика лежат в памяти отлаживаемого процесса и
+         * могут быть подделаны (так делают защиты и вредоносные программы).
+         * Указатель на адрес ядра здесь нельзя разыменовывать: промах по
+         * неотображённой странице ядра — синий экран, __try его не ловит.
+         * Поэтому каждый указатель проверяется на пользовательский диапазон.
+         */
+#define KF_USER_PTR_OK(p, len) \
+        ((ULONG_PTR)(p) != 0 && \
+         (ULONG_PTR)(p) < (ULONG_PTR)MM_HIGHEST_USER_ADDRESS && \
+         (ULONG_PTR)(p) + (len) <= (ULONG_PTR)MM_HIGHEST_USER_ADDRESS)
+
         PPEB_KF peb = (PPEB_KF)PsGetProcessPeb(process);
-        if (peb && peb->Ldr) {
+        if (KF_USER_PTR_OK(peb, sizeof(PEB_KF)) &&
+            KF_USER_PTR_OK(peb->Ldr, sizeof(PEB_LDR_DATA_KF))) {
             PLIST_ENTRY head = &peb->Ldr->InLoadOrderModuleList;
             PLIST_ENTRY entry = head->Flink;
 
-            while (entry != head && count < maxEntries) {
+            while (entry != head && count < maxEntries &&
+                   KF_USER_PTR_OK(entry, sizeof(LDR_ENTRY_KF))) {
                 PLDR_ENTRY_KF ldrEntry =
                     CONTAINING_RECORD(entry, LDR_ENTRY_KF, InLoadOrderLinks);
 
@@ -175,7 +189,8 @@ KfEnumModules(
                 outputEntries[count].BaseAddress = (ULONG64)ldrEntry->DllBase;
                 outputEntries[count].Size        = ldrEntry->SizeOfImage;
 
-                if (ldrEntry->BaseDllName.Length > 0 && ldrEntry->BaseDllName.Buffer) {
+                if (ldrEntry->BaseDllName.Length > 0 &&
+                    KF_USER_PTR_OK(ldrEntry->BaseDllName.Buffer, ldrEntry->BaseDllName.Length)) {
                     USHORT copyLen = ldrEntry->BaseDllName.Length;
                     if (copyLen > (KF_MAX_MODULE_NAME - 1) * sizeof(WCHAR))
                         copyLen = (KF_MAX_MODULE_NAME - 1) * sizeof(WCHAR);
@@ -203,14 +218,20 @@ KfEnumModules(
             ULONG               curAddr32;
 
             peb32Raw = PsGetProcessWow64Process(process);
-            if (peb32Raw) {
+            if (KF_USER_PTR_OK(peb32Raw, sizeof(PEB32_KF))) {
                 peb32 = (PPEB32_KF)peb32Raw;
                 if (peb32->Ldr) {
                     ldr32 = (PPEB_LDR_DATA32_KF)(ULONG_PTR)peb32->Ldr;
                     headAddr32 = (ULONG)((ULONG_PTR)&ldr32->InLoadOrderModuleList);
                     curAddr32  = ldr32->InLoadOrderModuleList.Flink;
 
-                    while (curAddr32 != headAddr32 && count < maxEntries && curAddr32 != 0) {
+                    /* Счётчик шагов: подделанный кольцевой список из уже
+                     * учтённых модулей не увеличивает count, и цикл без
+                     * ограничения повесил бы поток ретранслятора навсегда. */
+                    ULONG           guard = 0;
+
+                    while (curAddr32 != headAddr32 && count < maxEntries && curAddr32 != 0 &&
+                           guard++ < 4096) {
                         LDR_ENTRY32_KF *ldr32Entry;
                         ULONG           ii;
                         BOOLEAN         duplicate;
@@ -527,6 +548,12 @@ KfClearThreadHide(
     status = ZwQuerySystemInformation(CLEAR_SPI, buffer, bufSize, &retLen);
     if (status == STATUS_INFO_LENGTH_MISMATCH) {
         ExFreePoolWithTag(buffer, 'fKtH');
+        /* Тот же предел 64 МБ, что в threads.c/process.c: иначе
+         * retLen + 0x10000 может переполниться в маленький размер. */
+        if (retLen == 0 || retLen > 0x4000000UL) {
+            Irp->IoStatus.Information = 0;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         bufSize = retLen + 0x10000;
         buffer = ExAllocatePoolWithTag(NonPagedPool, bufSize, 'fKtH');
         if (!buffer) {

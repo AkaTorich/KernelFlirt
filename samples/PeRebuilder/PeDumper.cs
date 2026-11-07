@@ -39,7 +39,8 @@ public sealed class PeDumper
         }
 
         int lfanew = BitConverter.ToInt32(hdr, 0x3C);
-        if (lfanew < 0 || lfanew + 6 > hdr.Length)
+        // Need the whole NT headers (signature + file header + optional header incl. data dirs)
+        if (lfanew < 0 || lfanew + 24 + 0xF0 > hdr.Length)
         {
             _log("ERROR: Invalid e_lfanew");
             return null;
@@ -119,9 +120,21 @@ public sealed class PeDumper
         }
 
         // Fix OEP
+        if (oep < imageBase || oep - imageBase >= imageSize)
+        {
+            _log($"ERROR: OEP 0x{oep:X} is outside the image 0x{imageBase:X}..0x{imageBase + imageSize:X}");
+            return null;
+        }
         uint oepRva = (uint)(oep - imageBase);
         BitConverter.TryWriteBytes(pe.AsSpan(lfanew + 0x28), oepRva);
         _log($"OEP RVA = 0x{oepRva:X}");
+
+        // ImageBase = actual base the dump was taken from: absolute addresses inside the
+        // dump are already relocated to it, and ASLR is disabled below.
+        if (pe64)
+            BitConverter.TryWriteBytes(pe.AsSpan(lfanew + 24 + 24), imageBase);
+        else
+            BitConverter.TryWriteBytes(pe.AsSpan(lfanew + 24 + 28), (uint)imageBase);
 
         // Disable ASLR
         int dllCharsOff = lfanew + 24 + (pe64 ? 0x46 : 0x46);
@@ -175,6 +188,28 @@ public sealed class PeDumper
             uint vsize = BitConverter.ToUInt32(pe, o + 8);
             uint end = Align(vrva + vsize, sectAlign);
             if (end > lastSectEnd) lastSectEnd = end;
+        }
+
+        // The new section header must fit before the raw data of the first section
+        // (PointerToRawData == VirtualRva here), otherwise it would overwrite section bytes.
+        int newHdrOff = sectOff + numSections * 40;
+        uint firstRaw = uint.MaxValue;
+        for (int i = 0; i < numSections; i++)
+        {
+            uint rawPtr = BitConverter.ToUInt32(pe, sectOff + i * 40 + 20);
+            if (rawPtr != 0 && rawPtr < firstRaw) firstRaw = rawPtr;
+        }
+        if ((uint)(newHdrOff + 40) > firstRaw || newHdrOff + 40 > pe.Length)
+        {
+            _log("WARNING: No room for new section header — imports not rebuilt");
+            return pe;
+        }
+        // Section table must stay within SizeOfHeaders
+        uint sizeOfHeaders = BitConverter.ToUInt32(pe, lfanew + 24 + 60);
+        if (sizeOfHeaders < (uint)(newHdrOff + 40))
+        {
+            uint newSoh = Math.Min(Align((uint)(newHdrOff + 40), fileAlign), firstRaw);
+            BitConverter.TryWriteBytes(pe.AsSpan(lfanew + 24 + 60), newSoh);
         }
 
         uint importSectVa  = lastSectEnd;
@@ -374,14 +409,33 @@ public sealed class PeDumper
         while (offset < totalSize)
         {
             int toRead = Math.Min(chunkSize, totalSize - offset);
-            try
+            byte[]? chunk = null;
+            try { chunk = _api.Memory.ReadMemory(_api.TargetPid, address + (ulong)offset, (uint)toRead); }
+            catch { }
+            if (chunk != null && chunk.Length > 0)
             {
-                byte[]? chunk = _api.Memory.ReadMemory(_api.TargetPid, address + (ulong)offset, (uint)toRead);
-                if (chunk == null || chunk.Length == 0) break;
-                Array.Copy(chunk, 0, result, offset, chunk.Length);
-                offset += chunk.Length;
+                int n = Math.Min(chunk.Length, toRead);
+                Array.Copy(chunk, 0, result, offset, n);
+                offset += n;
+                continue;
             }
-            catch { break; }
+
+            // Chunk read failed (e.g. one PAGE_NOACCESS/guard page inside the image):
+            // read page by page and leave unreadable pages zeroed instead of
+            // truncating the rest of the dump.
+            int chunkEnd = offset + toRead;
+            while (offset < chunkEnd)
+            {
+                int page = Math.Min(0x1000, chunkEnd - offset);
+                try
+                {
+                    byte[]? p = _api.Memory.ReadMemory(_api.TargetPid, address + (ulong)offset, (uint)page);
+                    if (p != null)
+                        Array.Copy(p, 0, result, offset, Math.Min(p.Length, page));
+                }
+                catch { }
+                offset += page;
+            }
         }
 
         return result;

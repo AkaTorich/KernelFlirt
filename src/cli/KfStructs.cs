@@ -1,5 +1,5 @@
 // IOCTL коды и структуры — копия kf_shared.h для использования из C#.
-// Layout сопадает с native структурой (LayoutKind.Sequential, Pack=8).
+// Layout совпадает с native структурой (kf_shared.h — #pragma pack(1), здесь Pack=1).
 //
 // Изменения здесь должны идти в ногу с include/kf_shared.h.
 using System.Runtime.InteropServices;
@@ -219,13 +219,14 @@ internal struct KF_DEBUG_EVENT
     public KF_REGISTERS   Registers;
 }
 
-// Native layout:
+// Native layout (kf_shared.h, #pragma pack(1)):
 //   ULONG64 BaseAddress;    offset 0  (8)
 //   ULONG   Size;           offset 8  (4)
-//   WCHAR   Name[256];      offset 12 (512) — native использует Pack(natural),
-//                                              16-byte struct alignment не требует
+//   WCHAR   Name[256];      offset 12 (512)
 // Total = 12 + 512 = 524 байта.
-[StructLayout(LayoutKind.Sequential, Pack = 8, Size = 524)]
+// Pack = 1 обязателен: при Pack = 8 маршалер добивает явный Size до кратного
+// выравнивания ulong (528), и шаг по массиву записей уезжает на 4 байта.
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 524)]
 internal unsafe struct KF_MODULE_ENTRY
 {
     public ulong BaseAddress;
@@ -254,16 +255,16 @@ internal unsafe struct KF_KERNEL_MODULE_ENTRY
     public const int NameMaxChars = 256;
 }
 
-// Native layout (kf_shared.h):
+// Native layout (kf_shared.h, #pragma pack(1)):
 //   ULONG   ProcessId;      offset 0  (4)
 //   ULONG   SessionId;      offset 4  (4)
-//   ULONG64 PeakVirtualSize; offset 8  (8) — естественное выравнивание ULONG64
+//   ULONG64 PeakVirtualSize; offset 8  (8)
 //   WCHAR   Name[260];      offset 16 (520)
 // Total = 536 bytes.
 //
 // Имя читаем НЕ через `fixed char[]` (там были проблемы с layout у MSVC clang
 // сборки), а вручную через смещение: всё равно offset известен на уровне ABI.
-[StructLayout(LayoutKind.Sequential, Pack = 8, Size = 536)]
+[StructLayout(LayoutKind.Sequential, Pack = 1, Size = 536)]
 internal unsafe struct KF_PROCESS_ENTRY
 {
     public uint   ProcessId;

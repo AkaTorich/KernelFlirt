@@ -135,8 +135,9 @@ public struct DEBUG_VALUE
     // Raw bytes for vectors
     [FieldOffset(0)] public ulong RawLow;
     [FieldOffset(8)] public ulong RawHigh;
-    // Type tag at offset 24
-    [FieldOffset(24)] public uint Type;
+    // dbgeng.h: union (24 bytes) + ULONG TailOfRawBytes (offset 24) + ULONG Type (offset 28)
+    [FieldOffset(24)] public uint TailOfRawBytes;
+    [FieldOffset(28)] public uint Type;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -250,6 +251,9 @@ public interface IDebugClient5
     [PreserveSig] int EndProcessServer(ulong Server);
     [PreserveSig] int WaitForProcessServerEnd(uint Timeout);
     [PreserveSig] int IsKernelDebuggerEnabled();
+    [PreserveSig] int TerminateCurrentProcess();
+    [PreserveSig] int DetachCurrentProcess();
+    [PreserveSig] int AbandonCurrentProcess();
 
     // IDebugClient3 methods
     [PreserveSig] int GetRunningProcessSystemIdByExecutableNameWide(ulong Server, [MarshalAs(UnmanagedType.LPWStr)] string ExeName, uint Flags, out uint Id);
@@ -444,19 +448,22 @@ public interface IDebugRegisters2
     [PreserveSig] int GetStackOffset(out ulong Offset);
     [PreserveSig] int GetFrameOffset(out ulong Offset);
 
-    // IDebugRegisters2 additions
-    [PreserveSig] int GetInstructionOffset2(uint Source, out ulong Offset);
-    [PreserveSig] int GetStackOffset2(uint Source, out ulong Offset);
-    [PreserveSig] int GetFrameOffset2(uint Source, out ulong Offset);
+    // IDebugRegisters2 additions (vtable order as in dbgeng.h)
+    [PreserveSig] int GetDescriptionWide(uint Register, [MarshalAs(UnmanagedType.LPWStr)] StringBuilder Buffer, uint BufferSize, out uint DescSize, out DEBUG_REGISTER_DESCRIPTION Desc);
+    [PreserveSig] int GetIndexByNameWide([MarshalAs(UnmanagedType.LPWStr)] string Name, out uint Index);
     [PreserveSig] int GetNumberPseudoRegisters(out uint Number);
     [PreserveSig] int GetPseudoDescription(uint Register, StringBuilder Buffer, uint BufferSize, out uint DescSize, out ulong TypeModule, out uint TypeId);
+    [PreserveSig] int GetPseudoDescriptionWide(uint Register, [MarshalAs(UnmanagedType.LPWStr)] StringBuilder Buffer, uint BufferSize, out uint DescSize, out ulong TypeModule, out uint TypeId);
     [PreserveSig] int GetPseudoIndexByName([MarshalAs(UnmanagedType.LPStr)] string Name, out uint Index);
+    [PreserveSig] int GetPseudoIndexByNameWide([MarshalAs(UnmanagedType.LPWStr)] string Name, out uint Index);
     [PreserveSig] int GetPseudoValues(uint Source, uint Count, [In] uint[]? Indices, uint Start, [Out] DEBUG_VALUE[] Values);
     [PreserveSig] int SetPseudoValues(uint Source, uint Count, [In] uint[]? Indices, uint Start, [In] DEBUG_VALUE[] Values);
     [PreserveSig] int GetValues2(uint Source, uint Count, [In] uint[]? Indices, uint Start, [Out] DEBUG_VALUE[] Values);
     [PreserveSig] int SetValues2(uint Source, uint Count, [In] uint[]? Indices, uint Start, [In] DEBUG_VALUE[] Values);
     [PreserveSig] int OutputRegisters2(uint OutputControl, uint Source, uint Flags);
-    [PreserveSig] int GetDescription2(uint Register, StringBuilder Buffer, uint BufferSize, out uint DescSize, out DEBUG_REGISTER_DESCRIPTION Desc);
+    [PreserveSig] int GetInstructionOffset2(uint Source, out ulong Offset);
+    [PreserveSig] int GetStackOffset2(uint Source, out ulong Offset);
+    [PreserveSig] int GetFrameOffset2(uint Source, out ulong Offset);
 }
 
 [ComImport, Guid("f02fbecc-50ac-4f36-9ad9-c975e8f32ff8")]
@@ -538,6 +545,10 @@ public interface IDebugSystemObjects4
     [PreserveSig] int GetThreadIdByTeb(ulong Offset, out uint Id);
     [PreserveSig] int GetCurrentThreadSystemId(out uint SysId);
     [PreserveSig] int GetThreadIdBySystemId(uint SysId, out uint Id);
+    [PreserveSig] int GetCurrentThreadHandle(out ulong Handle);
+    [PreserveSig] int GetThreadIdByHandle(ulong Handle, out uint Id);
+    [PreserveSig] int GetNumberProcesses(out uint Number);
+    [PreserveSig] int GetProcessIdsByIndex(uint Start, uint Count, [Out] uint[]? Ids, [Out] uint[]? SysIds);
     [PreserveSig] int GetCurrentProcessDataOffset(out ulong Offset);
     [PreserveSig] int GetProcessIdByDataOffset(ulong Offset, out uint Id);
     [PreserveSig] int GetCurrentProcessPeb(out ulong Offset);
@@ -546,8 +557,9 @@ public interface IDebugSystemObjects4
     [PreserveSig] int GetProcessIdBySystemId(uint SysId, out uint Id);
     [PreserveSig] int GetCurrentProcessHandle(out ulong Handle);
     [PreserveSig] int GetProcessIdByHandle(ulong Handle, out uint Id);
-    [PreserveSig] int GetNumberProcesses(out uint Number);
-    [PreserveSig] int GetProcessIdsByIndex(uint Start, uint Count, [Out] uint[]? Ids, [Out] uint[]? SysIds);
+    [PreserveSig] int GetCurrentProcessExecutableName(StringBuilder Buffer, uint BufferSize, out uint ExeSize);
+
+    // IDebugSystemObjects2
     [PreserveSig] int GetCurrentProcessUpTime(out uint UpTime);
     [PreserveSig] int GetImplicitThreadDataOffset(out ulong Offset);
     [PreserveSig] int SetImplicitThreadDataOffset(ulong Offset);

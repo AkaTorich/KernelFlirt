@@ -144,13 +144,23 @@ public class AiProvider : IDisposable
             var line = await reader.ReadLineAsync(ct);
             if (line == null) break;
 
-            if (!line.StartsWith("data: ")) continue;
-            var data = line[6..];
+            if (!line.StartsWith("data:")) continue;
+            var data = line[5..].Trim();
             if (data == "[DONE]") break;
 
+            string? streamError = null;
             try
             {
                 using var doc = JsonDocument.Parse(data);
+                // Ошибка посреди потока приходит как {"error":{...}} без "choices"
+                if (doc.RootElement.TryGetProperty("error", out var errEl))
+                {
+                    streamError = errEl.ValueKind == JsonValueKind.Object && errEl.TryGetProperty("message", out var em)
+                        ? em.GetString() ?? errEl.GetRawText()
+                        : errEl.GetRawText();
+                }
+                else
+                {
                 var choices = doc.RootElement.GetProperty("choices");
                 if (choices.GetArrayLength() == 0) continue;
 
@@ -199,8 +209,12 @@ public class AiProvider : IDisposable
                         }
                     }
                 }
+                }
             }
             catch { }
+
+            if (streamError != null)
+                throw new Exception($"API stream error: {streamError}");
         }
 
         if (hasToolCalls && accToolCalls.Count > 0)
@@ -215,6 +229,7 @@ public class AiProvider : IDisposable
     {
         string? systemPrompt = null;
         var apiMessages = new List<object>();
+        List<object>? lastToolResults = null;
 
         foreach (var msg in messages)
         {
@@ -226,23 +241,34 @@ public class AiProvider : IDisposable
 
             if (msg.Role == "tool")
             {
-                apiMessages.Add(new
+                // Все tool_result на один ответ ассистента должны идти в ОДНОМ user-сообщении
+                var block = new { type = "tool_result", tool_use_id = msg.ToolCallId, content = msg.Content };
+                if (lastToolResults != null)
+                    lastToolResults.Add(block);
+                else
                 {
-                    role = "user",
-                    content = new[] { new { type = "tool_result", tool_use_id = msg.ToolCallId, content = msg.Content } }
-                });
+                    lastToolResults = new List<object> { block };
+                    apiMessages.Add(new { role = "user", content = lastToolResults });
+                }
+                continue;
             }
-            else if (msg.ToolCalls != null && msg.ToolCalls.Count > 0)
+            lastToolResults = null;
+
+            if (msg.ToolCalls != null && msg.ToolCalls.Count > 0)
             {
                 var contentBlocks = new List<object>();
                 foreach (var tc in msg.ToolCalls)
                 {
+                    // Инструмент без аргументов приходит с пустой строкой — это не JSON
+                    object input;
+                    try { input = JsonSerializer.Deserialize<object>(string.IsNullOrWhiteSpace(tc.Arguments) ? "{}" : tc.Arguments) ?? new { }; }
+                    catch (JsonException) { input = new { }; }
                     contentBlocks.Add(new
                     {
                         type = "tool_use",
                         id = tc.Id,
                         name = tc.Name,
-                        input = JsonSerializer.Deserialize<object>(tc.Arguments)
+                        input
                     });
                 }
                 apiMessages.Add(new { role = "assistant", content = contentBlocks });
@@ -309,15 +335,23 @@ public class AiProvider : IDisposable
             var line = await reader.ReadLineAsync(ct);
             if (line == null) break;
 
-            if (!line.StartsWith("data: ")) continue;
-            var data = line[6..];
+            if (!line.StartsWith("data:")) continue;
+            var data = line[5..].Trim();
 
+            string? streamError = null;
             try
             {
                 using var doc = JsonDocument.Parse(data);
                 var type = doc.RootElement.GetProperty("type").GetString();
 
-                if (type == "content_block_start")
+                if (type == "error")
+                {
+                    // Событие ошибки посреди потока (overloaded_error и т.п.)
+                    var errEl = doc.RootElement.TryGetProperty("error", out var e) ? e : doc.RootElement;
+                    streamError = errEl.TryGetProperty("message", out var em) ? em.GetString() : errEl.GetRawText();
+                    streamError ??= "unknown error";
+                }
+                else if (type == "content_block_start")
                 {
                     var cb = doc.RootElement.GetProperty("content_block");
                     var cbType = cb.GetProperty("type").GetString();
@@ -365,6 +399,9 @@ public class AiProvider : IDisposable
                 }
             }
             catch { }
+
+            if (streamError != null)
+                throw new Exception($"Anthropic stream error: {streamError}");
         }
 
         return toolCalls.Count > 0 ? toolCalls : null;

@@ -62,14 +62,25 @@ Write-OK "Real-Time Protection disabled via policy"
 Write-Step "Creating debug boot entry"
 
 # Check if debug entry already exists
-$existingDebug = & bcdedit /enum | Select-String "KernelFlirt Debug"
-if ($existingDebug) {
-    Write-Warn "Debug boot entry already exists, updating current entry only"
-    $debugGuid = "{current}"
+# /v shows real GUIDs; entries are separated by blank lines. Find the GUID of the
+# block that carries the "KernelFlirt Debug" description (language-independent).
+$existingGuid = $null
+$enumText = (& bcdedit /enum /v 2>&1) -join "`n"
+foreach ($block in ($enumText -split "`n\s*`n")) {
+    if ($block -match "KernelFlirt Debug" -and $block -match '\{([0-9a-fA-F-]{36})\}') {
+        $existingGuid = "{$($Matches[1])}"
+        break
+    }
+}
+if ($existingGuid) {
+    # Update the existing debug entry - never the entry we are booted from:
+    # "{current}" here would strip protections from the normal boot entry.
+    Write-Warn "Debug boot entry already exists: $existingGuid - updating it"
+    $debugGuid = $existingGuid
 } else {
     # Copy current entry
-    $copyOutput = & bcdedit /copy "{current}" /d "KernelFlirt Debug" 2>&1
-    if ($copyOutput -match '\{([0-9a-f-]+)\}') {
+    $copyOutput = (& bcdedit /copy "{current}" /d "KernelFlirt Debug" 2>&1) -join "`n"
+    if ($copyOutput -match '\{([0-9a-fA-F-]+)\}') {
         $debugGuid = "{$($Matches[1])}"
         Write-OK "Created boot entry: $debugGuid"
 
@@ -108,8 +119,9 @@ Write-Step "Fixing debugtype (removing Local override)"
 Write-OK "Removed debugtype from $debugGuid"
 
 # Also clean all other boot entries
-$allEntries = & bcdedit /enum 2>&1
-$guids = [regex]::Matches($allEntries, '\{[0-9a-f-]+\}') | ForEach-Object { $_.Value } | Sort-Object -Unique
+# /v: without it entries show aliases ({current}, {default}) that the GUID regex skips
+$allEntries = (& bcdedit /enum /v 2>&1) -join "`n"
+$guids = [regex]::Matches($allEntries, '\{[0-9a-fA-F-]{36}\}') | ForEach-Object { $_.Value } | Sort-Object -Unique
 foreach ($g in $guids) {
     & bcdedit /deletevalue $g debugtype 2>&1 | Out-Null
 }

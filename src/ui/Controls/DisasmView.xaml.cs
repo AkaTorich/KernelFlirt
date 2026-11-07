@@ -911,9 +911,16 @@ public partial class DisasmView : UserControl
             {
                 if (InstructionList.Items[_selectedIndex] is Border prev)
                 {
-                    bool prevHasBp = _instructions != null && _selectedIndex < _instructions.Count
-                        && _instructions[_selectedIndex].HasBreakpoint;
-                    prev.Background = prevHasBp ? BpLineColor : Brushes.Transparent;
+                    var prevInstr = _instructions != null && _selectedIndex < _instructions.Count
+                        ? _instructions[_selectedIndex] : null;
+                    bool prevHasBp = prevInstr?.HasBreakpoint == true;
+                    // Строка текущего RIP должна вернуть свою подсветку, а не стать
+                    // прозрачной — иначе после клика по ней маркер RIP пропадал.
+                    bool prevIsCur = prevInstr != null && (_currentRip.HasValue
+                        ? prevInstr.Address == _currentRip.Value
+                        : prevInstr.IsCurrentInstruction);
+                    prev.Background = prevIsCur ? CurrentLineColor
+                                    : prevHasBp ? BpLineColor : Brushes.Transparent;
                 }
             }
 

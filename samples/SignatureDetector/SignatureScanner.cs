@@ -74,25 +74,17 @@ public sealed class SignatureScanner
         // Parse PE
         if (headerBytes[0] != 'M' || headerBytes[1] != 'Z') return;
         int peOff = BitConverter.ToInt32(headerBytes, 0x3C);
-        if (peOff < 0 || peOff + 6 > headerBytes.Length) return;
+        // Need PE sig + COFF header (24) + AddressOfEntryPoint (opt+0x10, 4 bytes)
+        if (peOff < 0 || peOff > headerBytes.Length - (24 + 0x14)) return;
         if (BitConverter.ToInt32(headerBytes, peOff) != 0x4550) return;
 
-        bool is64 = BitConverter.ToUInt16(headerBytes, peOff + 4) == 0x8664;
         int optOff = peOff + 24;
-        uint epRva;
         int sectCount = BitConverter.ToUInt16(headerBytes, peOff + 6);
-        int sectOff;
-
-        if (is64)
-        {
-            epRva = BitConverter.ToUInt32(headerBytes, optOff + 16);
-            sectOff = optOff + 240; // sizeof IMAGE_OPTIONAL_HEADER64
-        }
-        else
-        {
-            epRva = BitConverter.ToUInt32(headerBytes, optOff + 16);
-            sectOff = optOff + 224; // sizeof IMAGE_OPTIONAL_HEADER32
-        }
+        // AddressOfEntryPoint is at opt+0x10 for both PE32 and PE32+. The section table
+        // follows the optional header of SizeOfOptionalHeader bytes (COFF+0x10) — not a
+        // fixed 224/240, and the old Machine==AMD64 test misparsed ARM64/IA64 PE32+ images.
+        uint epRva = BitConverter.ToUInt32(headerBytes, optOff + 16);
+        int sectOff = optOff + BitConverter.ToUInt16(headerBytes, peOff + 0x14);
 
         ulong epVa = baseAddr + epRva;
 
@@ -101,6 +93,15 @@ public sealed class SignatureScanner
         if (epRva != 0)
         {
             epBytes = _api.Memory.ReadMemory(pid, epVa, 512);
+            // EP close to the end of the last mapped page (typical for packer stubs):
+            // a 512-byte read crossing into unmapped memory fails as a whole —
+            // retry up to the page boundary.
+            if (epBytes == null)
+            {
+                uint toPageEnd = 0x1000 - (uint)(epVa & 0xFFF);
+                if (toPageEnd < 512)
+                    epBytes = _api.Memory.ReadMemory(pid, epVa, toPageEnd);
+            }
         }
 
         // Match ep_only signatures against entry point bytes

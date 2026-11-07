@@ -103,7 +103,9 @@ public sealed class ExportResolver
 
         // Fallback: use SDK symbol resolver
         string? symName = _api.Symbols.ResolveAddress(address);
-        if (!string.IsNullOrEmpty(symName) && symName.Contains('!'))
+        // Only an exact symbol is usable as an import name — "dll!Func+0x10" or
+        // "module+0x1234" would produce an import the loader can never resolve.
+        if (!string.IsNullOrEmpty(symName) && symName.Contains('!') && !symName.Contains('+'))
         {
             var parts = symName.Split('!', 2);
             string dllName = parts[0];
@@ -304,6 +306,7 @@ public sealed class ExportResolver
                 if (hdr == null || hdr.Length < 0x40 || hdr[0] != 0x4D) continue;
 
                 int lfanew = BitConverter.ToInt32(hdr, 0x3C);
+                if (lfanew < 0 || lfanew + 0x18 + 0x78 > hdr.Length) continue;
                 ushort magic = BitConverter.ToUInt16(hdr, lfanew + 0x18);
                 bool pe64 = magic == 0x20B;
                 int ddBase = lfanew + 0x18 + (pe64 ? 0x70 : 0x60);

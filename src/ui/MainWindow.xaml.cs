@@ -971,7 +971,8 @@ public partial class MainWindow : Window
             ToggleFullscreen();
             e.Handled = true;
         }
-        else if (e.Key == Key.Escape && VM.CanDisasmGoBack)
+        // Not while typing: Esc in the console/Go-to box must close its popup or clear it
+        else if (e.Key == Key.Escape && VM.CanDisasmGoBack && Keyboard.FocusedElement is not TextBox)
         {
             VM.DisasmGoBackCommand.Execute(null);
             e.Handled = true;
@@ -1140,7 +1141,7 @@ public partial class MainWindow : Window
         {
             VM.PushDisasmHistory();
             VM.DisasmAddress = mod.BaseAddress;
-            VM.TargetPid = 4;
+            if (VM.TargetPid == 0) VM.TargetPid = 4; // never retarget a debugged process; kernel reads use PID 4 anyway
             VM.RefreshDisassembly();
             RefreshDisasmView();
         }
@@ -1151,7 +1152,7 @@ public partial class MainWindow : Window
         if (KernelModulesGrid.SelectedItem is KernelModuleInfo mod)
         {
             VM.HexAddress = mod.BaseAddress;
-            VM.TargetPid = 4;
+            if (VM.TargetPid == 0) VM.TargetPid = 4; // never retarget a debugged process; kernel reads use PID 4 anyway
             VM.RefreshHexDump();
         }
     }
@@ -1185,7 +1186,7 @@ public partial class MainWindow : Window
         VM.PushDisasmHistory();
         var ep = VM.ResolveKernelEntryPoint(mod.BaseAddress);
         VM.DisasmAddress = ep;
-        VM.TargetPid = 4;
+        if (VM.TargetPid == 0) VM.TargetPid = 4; // never retarget a debugged process; kernel reads use PID 4 anyway
         VM.RefreshDisassembly();
         RefreshDisasmView();
         VM.Log($"Kernel module: {mod.Name} entry at {ep:X16}");
@@ -1354,11 +1355,10 @@ public partial class MainWindow : Window
 
     private void OnBreakpointRemove(object sender, RoutedEventArgs e)
     {
+        // Toggle with the BP's own type: ToggleBreakpointCommand always toggles a
+        // *software* BP, so for a HW/memory BP it added a new INT3 instead of removing.
         if (BpGrid.SelectedItem is Breakpoint bp)
-        {
-            VM.SelectedDisasmAddress = bp.Address;
-            VM.ToggleBreakpointCommand.Execute(null);
-        }
+            VM.SetBreakpointAtAddressWithType(bp.Address, bp.Type);
     }
 
     /* ================================================================== */
@@ -1868,8 +1868,11 @@ public partial class MainWindow : Window
 
     private void OnStringSetBreakpoint(object sender, RoutedEventArgs e)
     {
+        // ToggleBreakpointCommand takes no parameter — it ignored str.Address and
+        // toggled a BP at the disasm cursor. A string is data: use a memory (access)
+        // breakpoint; an INT3 would never fire there and would corrupt the string.
         if (StringsGrid.SelectedItem is StringEntry str)
-            VM.ToggleBreakpointCommand.Execute(str.Address);
+            VM.SetBreakpointAtAddressWithType(str.Address, BreakpointType.Memory);
     }
 
     private void OnStringCopyAddress(object sender, RoutedEventArgs e)

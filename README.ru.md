@@ -160,6 +160,13 @@ readline с сохранением истории между сессиями.
 
 Результат: `bin/Driver/`, `bin/Loader/`, `bin/Relay/`, `bin/UI/` (+ plugins + themes), `bin/Console/`
 
+GitHub Actions (`.github/workflows/build.yml`) собирает всё на каждый пуш; метка `v*` выпускает
+релиз с разделом этой версии из `CHANGELOG.md` и упакованной папкой `bin/`.
+
+**Тестовая цель:** `tests/KfTestDriver/` — простой драйвер, раз в секунду считает сумму 1..1000
+(точка останова — `KfTestWork`). На ВМ ставится скриптом `Scripts/install_test_driver.ps1`
+(скрипт и `KfTestDriver.sys` должны лежать в одной папке).
+
 ## Безопасность
 
 - **Только VM** — предназначен для виртуальных машин с testsigning

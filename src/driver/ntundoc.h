@@ -102,6 +102,11 @@ NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(
     _Out_opt_ PULONG ReturnLength
 );
 
+/* Thread is terminating (its kernel stack may already be gone) */
+NTKERNELAPI BOOLEAN PsIsThreadTerminating(
+    _In_ PETHREAD Thread
+);
+
 /* Thread to process */
 NTKERNELAPI PEPROCESS IoThreadToProcess(
     _In_ PETHREAD Thread
@@ -117,6 +122,28 @@ NTSYSAPI NTSTATUS NTAPI ZwProtectVirtualMemory(
     _Inout_ PSIZE_T RegionSize,
     _In_ ULONG NewProtect,
     _Out_ PULONG OldProtect
+);
+
+/* Query region info (MemoryBasicInformation = 0) — to keep the page's own
+ * protection when adding PAGE_GUARD for memory breakpoints. */
+typedef struct _KF_MEMORY_BASIC_INFORMATION {
+    PVOID   BaseAddress;
+    PVOID   AllocationBase;
+    ULONG   AllocationProtect;
+    USHORT  PartitionId;
+    SIZE_T  RegionSize;
+    ULONG   State;
+    ULONG   Protect;
+    ULONG   Type;
+} KF_MEMORY_BASIC_INFORMATION;
+
+typedef NTSTATUS (NTAPI *PFN_ZwQueryVirtualMemory)(
+    _In_ HANDLE ProcessHandle,
+    _In_opt_ PVOID BaseAddress,
+    _In_ ULONG MemoryInformationClass,
+    _Out_ PVOID MemoryInformation,
+    _In_ SIZE_T MemoryInformationLength,
+    _Out_opt_ PSIZE_T ReturnLength
 );
 
 /* Open process by ID */

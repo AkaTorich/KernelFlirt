@@ -6,10 +6,14 @@
 #include <stdio.h>
 #include <windows.h>
 
-int KfLoadDriver(const char *driverPath, const char *serviceName)
+/* driverPath is wide: the source .sys may live in a folder whose name is not
+   representable in the ANSI code page (e.g. Cyrillic on an English VM). */
+int KfLoadDriver(const wchar_t *driverPath, const char *serviceName)
 {
     SC_HANDLE   scManager = NULL;
     SC_HANDLE   scService = NULL;
+    wchar_t     srcPath[MAX_PATH];
+    wchar_t     destPathW[MAX_PATH];
     char        fullPath[MAX_PATH];
     char        destPath[MAX_PATH];
     char        winDir[MAX_PATH];
@@ -17,15 +21,15 @@ int KfLoadDriver(const char *driverPath, const char *serviceName)
     int         result = 0;
 
     /* Get full path of source .sys */
-    pathLen = GetFullPathNameA(driverPath, MAX_PATH, fullPath, NULL);
+    pathLen = GetFullPathNameW(driverPath, MAX_PATH, srcPath, NULL);
     if (pathLen == 0 || pathLen >= MAX_PATH) {
         printf("[!] Failed to resolve driver path: %lu\n", GetLastError());
         return 1;
     }
 
     /* Check file exists */
-    if (GetFileAttributesA(fullPath) == INVALID_FILE_ATTRIBUTES) {
-        printf("[!] Driver file not found: %s\n", fullPath);
+    if (GetFileAttributesW(srcPath) == INVALID_FILE_ATTRIBUTES) {
+        printf("[!] Driver file not found: %ls\n", srcPath);
         return 1;
     }
 
@@ -34,8 +38,10 @@ int KfLoadDriver(const char *driverPath, const char *serviceName)
     _snprintf(destPath, MAX_PATH, "%s\\System32\\drivers\\%s.sys",
               winDir, serviceName);
     destPath[MAX_PATH - 1] = '\0';
+    MultiByteToWideChar(CP_ACP, 0, destPath, -1, destPathW, MAX_PATH);
+    destPathW[MAX_PATH - 1] = L'\0';
 
-    if (!CopyFileA(fullPath, destPath, FALSE)) {
+    if (!CopyFileW(srcPath, destPathW, FALSE)) {
         printf("[!] Failed to copy driver to %s: %lu\n", destPath, GetLastError());
         return 1;
     }
@@ -75,6 +81,19 @@ int KfLoadDriver(const char *driverPath, const char *serviceName)
                 CloseServiceHandle(scManager);
                 return 1;
             }
+            /* The existing registration may point at another file (older install,
+               other path) — StartService would then load that one, not the copy
+               we just made.  Re-point it at our copy. */
+            if (!ChangeServiceConfigA(scService, SERVICE_KERNEL_DRIVER,
+                                      SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                                      fullPath, NULL, NULL, NULL, NULL, NULL, NULL)) {
+                printf("[!] ChangeServiceConfig failed: %lu\n", GetLastError());
+            }
+        } else if (err == ERROR_SERVICE_MARKED_FOR_DELETE) {
+            printf("[!] CreateService failed: service '%s' is marked for deletion.\n", serviceName);
+            printf("[!] Close tools holding it open (services.msc, relay) or reboot, then retry.\n");
+            CloseServiceHandle(scManager);
+            return 1;
         } else {
             printf("[!] CreateService failed: %lu\n", err);
             CloseServiceHandle(scManager);
@@ -132,7 +151,20 @@ int KfUnloadDriver(const char *serviceName)
             result = 1;
         }
     } else {
-        printf("[+] Driver stopped\n");
+        /* STOP only queues the request: the driver may still be unloading
+           (STOP_PENDING), keeping the .sys file locked for the delete below. */
+        int i;
+        for (i = 0; i < 50 && svcStatus.dwCurrentState != SERVICE_STOPPED; i++) {
+            Sleep(100);
+            if (!QueryServiceStatus(scService, &svcStatus))
+                break;
+        }
+        if (svcStatus.dwCurrentState == SERVICE_STOPPED) {
+            printf("[+] Driver stopped\n");
+        } else {
+            printf("[!] Driver did not stop in 5 s (state %lu)\n", svcStatus.dwCurrentState);
+            result = 1;
+        }
     }
 
     /* Delete the service */
@@ -162,6 +194,8 @@ int KfUnloadDriver(const char *serviceName)
 
         if (DeleteFileA(destPath)) {
             printf("[+] Removed %s\n", destPath);
+        } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+            printf("[!] Could not remove %s: %lu\n", destPath, GetLastError());
         }
     }
 

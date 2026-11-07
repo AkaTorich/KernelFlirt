@@ -46,6 +46,8 @@ internal static class Program
         public ulong LastRip;
         public ulong LastRsp;
         public KF_REGISTERS? LastRegs;   // снимок для парсера выражений
+        public uint  LastEventType;      // KF_DBG_* события, на котором стоит поток (0 — нет)
+        public ulong LastEventAddr;      // адрес этого события
         public readonly List<BpRec> Breakpoints = new();
     }
 
@@ -94,7 +96,10 @@ internal static class Program
         }
         var parts = spec.Split(':');
         string host = parts[0];
-        int port = parts.Length > 1 ? int.Parse(parts[1]) : 31337;
+        int port = 31337;
+        // Вызов из Main вне try: int.Parse на кривом порте ронял бы консоль на старте.
+        if (parts.Length > 1 && (!int.TryParse(parts[1], out port) || port <= 0 || port > 65535))
+        { Print($"неверный порт: {parts[1]}"); return; }
         if (Client.ConnectRemote(host, port)) Print($"connected ({host}:{port})");
         else Print($"connect failed ({host}:{port})");
     }
@@ -654,7 +659,7 @@ internal static class Program
             + $"ImageBase={Addr(p.ImageBase)} ({Ansi.Wrap(Ansi.Yellow, is32 ? "x86 / WoW64" : "x64")})");
         if (p.EntryPatchBytes == 0)
         {
-            Info("entry-patch пропущен — поток уже исполняется, attach по PID");
+            Info("entry-patch пропущен — главный поток стоит в SUSPENDED до загрузчика");
         }
         else
         {
@@ -736,7 +741,12 @@ internal static class Program
         }
         else
         {
-            Print($"attached to running PID {p.ProcessId}");
+            // Релей создаёт процесс с CREATE_SUSPENDED и без патча его не отпускает:
+            // поток так и висит в suspend. Отмечаем это состояние, чтобы `g`
+            // сделал ResumeThread (ContinueDebugEvent здесь не к чему — потока нет в хуке).
+            lock (Sess.Lock) { Sess.IsBreak = true; Sess.IsPausedViaSuspend = true; Sess.LastEventType = 0; }
+            Print($"PID {p.ProcessId}: главный поток приостановлен до загрузчика — `g` для запуска");
+            StartTrapFrameKeeper();
         }
     }
 
@@ -857,7 +867,13 @@ internal static class Program
             var updated = SetRegister(cur.Value, name, newVal);
             if (updated == null) { Print($"неизвестный регистр: {name}"); return; }
             if (Client.WriteRegisters(pid, tid, updated.Value))
+            {
+                // Снимок для выражений (`d rsp`, `u rip`) и маркера ► — иначе он
+                // показывал бы значение до записи.
+                lock (Sess.Lock)
+                { Sess.LastRegs = updated.Value; Sess.LastRip = updated.Value.Rip; Sess.LastRsp = updated.Value.Rsp; }
                 Print($"{name} = 0x{newVal:X}");
+            }
             else
                 Print("WriteRegisters FAIL (проверь CS/SS/RIP/RSP — драйвер валидирует селекторы и каноничность)");
             return;
@@ -954,6 +970,19 @@ internal static class Program
 
     // ── Память ───────────────────────────────────────────────────────────
 
+    // Потолок одного чтения — KF_MAX_BUFFER релея (4 МБ).
+    private const int MaxReadBytes = 0x400000;
+
+    /// <summary>Счётчик элементов из аргумента (десятичный). Отрицательные/нулевые/мусор —
+    /// значение по умолчанию; сверху ограничен так, чтобы count*unit не переполнял int
+    /// и не превышал потолок чтения (иначе (uint)(отрицательное) = запрос на 4 ГБ).</summary>
+    private static int ParseCount(string s, int def, int unit)
+    {
+        if (s.Length > 0 && int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n > 0)
+            return Math.Min(n, MaxReadBytes / unit);
+        return def;
+    }
+
     private static void CmdDump(string arg, bool byteMode)
     {
         if (!Require(Client.IsConnected, "не подключено")) return;
@@ -961,9 +990,7 @@ internal static class Program
         if (!Require(pid != 0, "target не задан")) return;
         var (saddr, scount) = Split(arg);
         if (!TryParseValue(saddr, out ulong addr)) { Print("usage: d <addr> [count]"); return; }
-        int count = byteMode ? 64 : 8;
-        if (scount.Length > 0 && int.TryParse(scount, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n))
-            count = n;
+        int count = ParseCount(scount, byteMode ? 64 : 8, byteMode ? 1 : 8);
         uint size = (uint)(byteMode ? count : count * 8);
         var data = Client.ReadMemory(pid, addr, size);
         if (data == null) { Print("ReadMemory FAIL"); return; }
@@ -1039,9 +1066,7 @@ internal static class Program
         if (!TryParseValue(saddr, out ulong addr))
         { Print($"usage: {(wide ? "du" : "da")} <addr> [count]"); return; }
 
-        int count = 64;
-        if (scount.Length > 0 && int.TryParse(scount, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n > 0)
-            count = n;
+        int count = ParseCount(scount, 64, wide ? 2 : 1);
 
         uint bytesToRead = (uint)(wide ? count * 2 : count);
         var data = Client.ReadMemory(pid, addr, bytesToRead);
@@ -1078,9 +1103,7 @@ internal static class Program
         if (!TryParseValue(saddr, out ulong addr))
         { Print($"usage: {(unit == 4 ? "dd" : "dw")} <addr> [count]"); return; }
 
-        int count = unit == 4 ? 16 : 32;
-        if (scount.Length > 0 && int.TryParse(scount, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n > 0)
-            count = n;
+        int count = ParseCount(scount, unit == 4 ? 16 : 32, unit);
 
         uint size = (uint)(count * unit);
         var data = Client.ReadMemory(pid, addr, size);
@@ -1111,11 +1134,8 @@ internal static class Program
         var (saddr, scount) = Split(arg);
         if (!TryParseValue(saddr, out ulong addr)) { Print("usage: dp <addr> [count]"); return; }
 
-        int count = 8;
-        if (scount.Length > 0 && int.TryParse(scount, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n > 0)
-            count = n;
-
         int unit = is32 ? 4 : 8;
+        int count = ParseCount(scount, 8, unit);
         var data = Client.ReadMemory(pid, addr, (uint)(count * unit));
         if (data == null) { Print("ReadMemory FAIL"); return; }
         for (int i = 0; i + unit <= data.Length; i += unit)
@@ -1279,13 +1299,11 @@ internal static class Program
         }
         else if (!TryParseValue(saddr, out addr)) { Print("usage: u <addr> [count]"); return; }
 
-        int count = 16;
-        if (scount.Length > 0 && int.TryParse(scount, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n))
-            count = n;
+        int count = ParseCount(scount, 16, 12);
 
         // Грубая оценка: средняя длина x64 инструкции ~5 байт, читаем с запасом
         uint size = (uint)(count * 12);
-        var data = Client.ReadMemory(pid, addr, size);
+        var data = ReadMemoryInPage(pid, addr, size);
         if (data == null) { Print("ReadMemory FAIL"); return; }
 
         bool is32; lock (Sess.Lock) is32 = Sess.Is32Bit;
@@ -1340,6 +1358,9 @@ internal static class Program
             else { Print("usage: bp <addr> [if <cond>]"); return; }
         }
 
+        if (HasSwBpAt(addr))
+        { Err($"по адресу {Addr(addr)} BP уже стоит (`bl`; снять — `bc`)"); return; }
+
         var handle = Client.SetBreakpoint(pid, 0, addr, 0);
         if (handle == null) { Err($"SetBreakpoint @ {Addr(addr)} FAIL"); return; }
         lock (Sess.Lock) Sess.Breakpoints.Add(new BpRec(handle.Value, addr, cond: cond));
@@ -1385,11 +1406,19 @@ internal static class Program
             Ok($"{Kw("cleared")} {Num(all.Count)} BPs");
             return;
         }
-        if (!TryParseValue(arg, out ulong v)) { Err("usage: bc <addr | handle | all>"); return; }
         lock (Sess.Lock)
         {
-            int idx = Sess.Breakpoints.FindIndex(b => b.Handle == (uint)v || b.Addr == v);
-            if (idx < 0) { Err($"BP не найдена: {Hex(v)}"); return; }
+            // `bl` печатает handle десятичным ([10]) — так его и разбираем. Иначе `bc 10`
+            // через hex-парсер искал бы handle 16 и мог снять чужую точку.
+            int idx = -1;
+            if (uint.TryParse(arg, NumberStyles.None, CultureInfo.InvariantCulture, out uint hnd))
+                idx = Sess.Breakpoints.FindIndex(b => b.Handle == hnd);
+            if (idx < 0)
+            {
+                if (!TryParseValue(arg, out ulong v)) { Err("usage: bc <addr | handle | all>"); return; }
+                idx = Sess.Breakpoints.FindIndex(b => b.Addr == v);
+                if (idx < 0) { Err($"BP не найдена: {arg}"); return; }
+            }
             var entry = Sess.Breakpoints[idx];
             Sess.Breakpoints.RemoveAt(idx);
             if (Client.RemoveBreakpoint(entry.Handle))
@@ -1467,6 +1496,38 @@ internal static class Program
 
     // ── Execution ────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Режим продолжения из события: если поток стоит на собственной SW BP (0xCC всё
+    /// ещё в памяти), нужен StepPast — драйвер вернёт оригинальный байт, сделает шаг
+    /// и снова взведёт 0xCC. С Run поток исполнил бы тот же INT3 и тут же снова
+    /// остановился на той же точке (как UI: _hitSwBp ? STEP_PAST : RUN).
+    /// </summary>
+    private static uint RunMode()
+    {
+        lock (Sess.Lock)
+        {
+            bool atSwBp = Sess.LastEventType == DbgEventType.Breakpoint
+                && Sess.Breakpoints.Any(b => b.Kind == "sw" && b.Addr == Sess.LastEventAddr);
+            return atSwBp ? ContinueMode.StepPast : ContinueMode.Run;
+        }
+    }
+
+    /// <summary>Продолжить поток из события (g/p/o и тихий пропуск условной BP).</summary>
+    private static bool ContinueRun()
+    {
+        if (!Client.ContinueDebugEvent(RunMode())) return false;
+        lock (Sess.Lock) Sess.LastEventType = 0;
+        return true;
+    }
+
+    /// <summary>Есть ли уже SW BP (постоянная или временная) по адресу.
+    /// Две записи драйвера на один адрес ломают восстановление байта:
+    /// вторая запоминает 0xCC первой как «оригинал».</summary>
+    private static bool HasSwBpAt(ulong addr)
+    {
+        lock (Sess.Lock) return Sess.Breakpoints.Any(b => b.Kind == "sw" && b.Addr == addr);
+    }
+
     private static void CmdGo(string arg = "")
     {
         if (!Require(Client.IsConnected, "не подключено")) return;
@@ -1490,12 +1551,20 @@ internal static class Program
             }
             if (!Evaluator.TryEval(arg, out ulong target))
             { Print($"g: не смог разобрать адрес '{arg}'"); return; }
-            var h = Client.SetBreakpoint(pid, 0, target, KfBpType.Software);
-            if (h == null) { Err($"g: SetBreakpoint @ {Addr(target)} FAIL"); return; }
-            lock (Sess.Lock) Sess.Breakpoints.Add(new BpRec(h.Value, target, temp: true));
             string? rsym = Syms.Resolve(target);
             string rtail = rsym != null ? "  " + Ansi.Wrap(Ansi.Yellow, rsym) : "";
-            Info($"{Kw("run to")} {Addr(target)}{rtail} (temp BP [{h.Value}])");
+            if (HasSwBpAt(target))
+            {
+                // По адресу уже стоит BP — она и остановит, вторая запись не нужна.
+                Info($"{Kw("run to")} {Addr(target)}{rtail} (BP уже стоит)");
+            }
+            else
+            {
+                var h = Client.SetBreakpoint(pid, 0, target, KfBpType.Software);
+                if (h == null) { Err($"g: SetBreakpoint @ {Addr(target)} FAIL"); return; }
+                lock (Sess.Lock) Sess.Breakpoints.Add(new BpRec(h.Value, target, temp: true));
+                Info($"{Kw("run to")} {Addr(target)}{rtail} (temp BP [{h.Value}])");
+            }
         }
 
         if (is32)
@@ -1516,7 +1585,7 @@ internal static class Program
         }
         else
         {
-            if (!Client.ContinueDebugEvent(ContinueMode.Run))
+            if (!ContinueRun())
             { Err("ContinueDebugEvent FAIL (поток не в хуке — `interrupt`?)"); return; }
             lock (Sess.Lock) { Sess.IsBreak = false; Sess.IsPausedViaSuspend = false; }
             Ok($"{Kw("running")} (PID {Pid(pid)}, TID {Pid(tid)})");
@@ -1532,8 +1601,10 @@ internal static class Program
     /// </summary>
     private static void Wow64Run(uint pid)
     {
+        // В spin-trap превращаем только точки на исполнение: адрес watchpoint'а
+        // (ba w/r) или memory BP — это данные, EB FE туда записывать нельзя.
         List<BpRec> bpsSnap;
-        lock (Sess.Lock) bpsSnap = Sess.Breakpoints.ToList();
+        lock (Sess.Lock) bpsSnap = Sess.Breakpoints.Where(b => b.Kind is "sw" or "hw-e").ToList();
 
         var threadsList = Client.EnumThreads(pid);
         if (threadsList.Count == 0) { Print("WoW64 Run: нет потоков"); return; }
@@ -1550,15 +1621,11 @@ internal static class Program
 
         // Перед записью EB FE прочитаем текущие байты (могут быть с 0xCC от прошлой
         // установки BP — релей патчит .text через CR0.WP, так что 0xCC реально лежит).
-        var saved = new Dictionary<ulong, byte[]>();
-        var spin = new byte[] { 0xEB, 0xFE };
-        foreach (var b in bpsSnap)
-        {
-            var cur = Client.ReadMemory(pid, b.Addr, 2);
-            if (cur == null || cur.Length < 2) continue;
-            saved[b.Addr] = cur;
-            Client.WriteMemory(pid, b.Addr, spin);
-        }
+        // Все оригиналы читаются ДО записи: sw + hw-e на одном адресе или соседние BP
+        // иначе сохранили бы наши же EB FE как «оригинал».
+        var saved = SaveOriginals(pid, bpsSnap.Select(b => b.Addr).Distinct());
+        if (saved == null) return;
+        if (!WriteSpinTraps(pid, saved)) { RestoreOriginals(pid, saved); return; }
         Print($"WoW64 Run: {saved.Count} BP -> EB FE trap, resuming...");
 
         foreach (var t in threadsList) Client.ResumeThread(t.ThreadId);
@@ -1589,7 +1656,7 @@ internal static class Program
 
         // Останавливаем все потоки, восстанавливаем байты.
         foreach (var t in threadsList) Client.SuspendThread(t.ThreadId);
-        foreach (var kv in saved) Client.WriteMemory(pid, kv.Key, kv.Value);
+        RestoreOriginals(pid, saved);
 
         lock (Sess.Lock)
         {
@@ -1613,13 +1680,14 @@ internal static class Program
     private static void CmdStepInto()
     {
         if (!Require(Client.IsConnected, "не подключено")) return;
-        uint pid, tid; bool susp, is32;
+        uint pid, tid; bool susp, is32, isBreak;
         lock (Sess.Lock)
         {
             pid = Sess.TargetPid; tid = Sess.CurrentTid;
-            susp = Sess.IsPausedViaSuspend; is32 = Sess.Is32Bit;
+            susp = Sess.IsPausedViaSuspend; is32 = Sess.Is32Bit; isBreak = Sess.IsBreak;
         }
         if (!Require(pid != 0, "target не задан")) return;
+        if (!Require(isBreak, "target исполняется — сначала остановка (bp / interrupt)")) return;
 
         // WoW64 (x86): KdTrap-хук не ловит исключения 32-битного кода, поэтому
         // классический Continue/SingleStep+TF не работает. Используем EB-FE-trap:
@@ -1645,43 +1713,50 @@ internal static class Program
         {
             if (!Client.ContinueDebugEvent(ContinueMode.StepInto))
                 Err("ContinueDebugEvent FAIL");
-            else { lock (Sess.Lock) Sess.IsBreak = false; Ok(Kw("step into")); }
+            else { lock (Sess.Lock) { Sess.IsBreak = false; Sess.LastEventType = 0; } Ok(Kw("step into")); }
         }
     }
 
     private static void CmdStepOver()
     {
         if (!Require(Client.IsConnected, "не подключено")) return;
-        uint pid, tid; bool susp, is32;
+        uint pid, tid; bool susp, is32, isBreak;
         lock (Sess.Lock)
         {
             pid = Sess.TargetPid; tid = Sess.CurrentTid;
-            susp = Sess.IsPausedViaSuspend; is32 = Sess.Is32Bit;
+            susp = Sess.IsPausedViaSuspend; is32 = Sess.Is32Bit; isBreak = Sess.IsBreak;
         }
         if (!Require(pid != 0, "target не задан")) return;
+        if (!Require(isBreak, "target исполняется — сначала остановка (bp / interrupt)")) return;
 
         // Получаем текущий IP и декодируем одну инструкцию.
         var regs = Client.ReadRegisters(pid, tid);
         if (regs == null) { Print("ReadRegisters FAIL"); return; }
         ulong ip = is32 ? (regs.Value.Rip & 0xFFFFFFFF) : regs.Value.Rip;
-        var mem = Client.ReadMemory(pid, ip, 16);
+        var mem = ReadMemoryInPage(pid, ip, 16);
         if (mem == null) { Print("ReadMemory(ip) FAIL"); return; }
-        var info = Iced.Intel.FlowControl.Next;  // используется ниже
         var insn = Disasm.DecodeOne(mem, ip, is32);
         if (insn == null) { Print("Disasm: не удалось декодировать инструкцию"); return; }
-        info = insn.Value.Flow;
+        var flow = insn.Value.Flow;
+
+        // Native x64: ret / jmp reg|[mem] — адрес продолжения статически неизвестен
+        // (NextAddress недостижим, temp BP туда никогда не сработает и поток уйдёт).
+        // Для не-call инструкций step over = step into, делаем точный шаг по TF.
+        if (!is32 && (flow is Iced.Intel.FlowControl.Return or Iced.Intel.FlowControl.IndirectBranch
+                      || (flow == Iced.Intel.FlowControl.UnconditionalBranch && insn.Value.BranchTarget == null)))
+        {
+            CmdStepInto();
+            return;
+        }
 
         // Step Over — мы хотим оказаться на «следующей логической» инструкции
         // ПОСЛЕ исполнения текущей. Для большинства инструкций это IP + length.
         // Для условных ветвей (jcc) мы не знаем заранее куда пойдёт, поэтому
         // ставим target и сюда и в branch — wow64 spin или temp-BP сработает там,
         // где поток реально окажется.
-        var targets = new List<ulong> { insn.Value.NextAddress };
-        if (info == Iced.Intel.FlowControl.ConditionalBranch && insn.Value.BranchTarget is { } bt)
-            targets.Add(bt);
-        // Безусловный jmp с известным target — только туда, без NextAddress (он недостижим).
-        if (info == Iced.Intel.FlowControl.UnconditionalBranch && insn.Value.BranchTarget is { } bt2)
-            targets = new List<ulong> { bt2 };
+        var targets = StepTargets(insn.Value, pid, regs.Value.Rsp, is32, into: false);
+        if (targets == null)
+        { Print($"step over: адрес продолжения после `{insn.Value.Mnemonic}` неизвестен — `bp` + `g`"); return; }
 
         Ok($"{Kw("step over")}: {Ansi.Wrap(Ansi.Blue, insn.Value.Mnemonic)} @ {Addr(ip)} -> "
             + string.Join(", ", targets.Select(t => Addr(t))));
@@ -1698,37 +1773,97 @@ internal static class Program
         // Native x64: ставим temp BP (флаг IsTemp=true) на каждый target.
         // После события listener вызовет ClearTempBreakpoints() и они снимутся
         // автоматически — пользователю их через `bl` будут видны как «[temp]».
-        foreach (var addr in targets)
+        ResumeWithTempBps(pid, tid, susp, targets);
+    }
+
+    /// <summary>
+    /// Ставит временные SW BP на <paramref name="targets"/> (кроме адресов, где BP уже
+    /// есть) и отпускает поток: ResumeThread из suspend-состояния либо ContinueDebugEvent
+    /// (StepPast, если стоим на своей SW BP). При неудаче продолжения temp-точки снимаются.
+    /// </summary>
+    private static void ResumeWithTempBps(uint pid, uint tid, bool susp, IEnumerable<ulong> targets)
+    {
+        foreach (var addr in targets.Distinct())
         {
-            var h = Client.SetBreakpoint(pid, 0, addr, 0);
+            if (HasSwBpAt(addr)) continue;
+            var h = Client.SetBreakpoint(pid, 0, addr, KfBpType.Software);
             if (h.HasValue)
                 lock (Sess.Lock) Sess.Breakpoints.Add(new BpRec(h.Value, addr, temp: true));
+            else
+                Err($"temp BP @ {Addr(addr)} FAIL");
         }
 
-        lock (Sess.Lock) { Sess.IsBreak = false; }
-        if (susp)
+        bool resumed = susp ? Client.ResumeThread(tid) : ContinueRun();
+        if (!resumed)
         {
-            lock (Sess.Lock) Sess.IsPausedViaSuspend = false;
-            Client.ResumeThread(tid);
+            ClearTempBreakpoints();
+            Err(susp ? "ResumeThread FAIL" : "ContinueDebugEvent FAIL");
+            return;
         }
-        else
-        {
-            Client.ContinueDebugEvent(ContinueMode.Run);
-        }
-
+        lock (Sess.Lock) { Sess.IsBreak = false; Sess.IsPausedViaSuspend = false; }
         // Listener поймает событие → OnDebugEvent → ClearTempBreakpoints.
+    }
+
+    /// <summary>
+    /// Куда может прийти поток после исполнения <paramref name="insn"/>.
+    /// into=false — шаг через call (step over), into=true — шаг внутрь.
+    /// null — адрес статически не вычислить (jmp reg / jmp [mem]).
+    /// </summary>
+    private static List<ulong>? StepTargets(InsnInfo insn, uint pid, ulong sp, bool is32, bool into)
+    {
+        switch (insn.Flow)
+        {
+            case Iced.Intel.FlowControl.ConditionalBranch:
+                return insn.BranchTarget is ulong ct
+                    ? new List<ulong> { insn.NextAddress, ct }
+                    : new List<ulong> { insn.NextAddress };
+            case Iced.Intel.FlowControl.UnconditionalBranch:
+                return insn.BranchTarget is ulong ut ? new List<ulong> { ut } : null;
+            case Iced.Intel.FlowControl.Call:
+                if (into && insn.BranchTarget is ulong callT) return new List<ulong> { callT };
+                return new List<ulong> { insn.NextAddress };
+            case Iced.Intel.FlowControl.IndirectCall:
+                // call reg / call [mem]: цель не вычисляем — шагаем через вызов.
+                return new List<ulong> { insn.NextAddress };
+            case Iced.Intel.FlowControl.IndirectBranch:
+                return null;
+            case Iced.Intel.FlowControl.Return:
+            {
+                // ret / ret imm16: возврат по адресу на вершине стека.
+                if (is32) sp &= 0xFFFFFFFF;
+                uint ptr = is32 ? 4u : 8u;
+                var d = Client.ReadMemory(pid, sp, ptr);
+                if (d == null || d.Length < ptr) return null;
+                return new List<ulong> { is32 ? BitConverter.ToUInt32(d, 0) : BitConverter.ToUInt64(d, 0) };
+            }
+            default:
+                return new List<ulong> { insn.NextAddress };
+        }
+    }
+
+    /// <summary>ReadMemory, который при неудаче повторяет чтение до конца страницы:
+    /// окно для дизасма у края секции не должно падать целиком из-за невыделенной
+    /// соседней страницы.</summary>
+    private static byte[]? ReadMemoryInPage(uint pid, ulong addr, uint size)
+    {
+        var data = Client.ReadMemory(pid, addr, size);
+        if (data != null) return data;
+        ulong toPageEnd = 0x1000 - (addr & 0xFFF);
+        if (toPageEnd >= size) return null;
+        return Client.ReadMemory(pid, addr, (uint)toPageEnd);
     }
 
     private static void CmdStepOut()
     {
         if (!Require(Client.IsConnected, "не подключено")) return;
-        uint pid, tid; bool susp, is32;
+        uint pid, tid; bool susp, is32, isBreak;
         lock (Sess.Lock)
         {
             pid = Sess.TargetPid; tid = Sess.CurrentTid;
-            susp = Sess.IsPausedViaSuspend; is32 = Sess.Is32Bit;
+            susp = Sess.IsPausedViaSuspend; is32 = Sess.Is32Bit; isBreak = Sess.IsBreak;
         }
         if (!Require(pid != 0, "target не задан")) return;
+        if (!Require(isBreak, "target исполняется — сначала остановка (bp / interrupt)")) return;
 
         // Читаем return address с верха стека (RSP для x64, ESP для x86).
         var regs = Client.ReadRegisters(pid, tid);
@@ -1753,19 +1888,7 @@ internal static class Program
         }
 
         // Native x64: temp BP на return + Continue/Resume — авто-снимется в OnDebugEvent.
-        var h = Client.SetBreakpoint(pid, 0, retAddr, 0);
-        if (h.HasValue) lock (Sess.Lock) Sess.Breakpoints.Add(new BpRec(h.Value, retAddr, temp: true));
-
-        lock (Sess.Lock) Sess.IsBreak = false;
-        if (susp)
-        {
-            lock (Sess.Lock) Sess.IsPausedViaSuspend = false;
-            Client.ResumeThread(tid);
-        }
-        else
-        {
-            Client.ContinueDebugEvent(ContinueMode.Run);
-        }
+        ResumeWithTempBps(pid, tid, susp, new[] { retAddr });
     }
 
     /// <summary>
@@ -1882,14 +2005,19 @@ internal static class Program
         if (regs == null) { Print("ReadRegisters FAIL"); return false; }
         ulong eip = regs.Value.Rip & 0xFFFFFFFF;
 
-        // Читаем небольшое окно от EIP, декодируем одну инструкцию чтобы узнать её длину.
-        var memBytes = Client.ReadMemory(pid, eip, 16);
+        // Читаем небольшое окно от EIP, декодируем одну инструкцию. Ловушка ставится
+        // туда, куда поток реально придёт: EIP+len для обычной инструкции, но цель
+        // для call/jmp, обе ветки для jcc, [esp] для ret. Иначе на переходе EIP+len
+        // недостижим — 5 с таймаута, и поток останавливается где попало.
+        var memBytes = ReadMemoryInPage(pid, eip, 16);
         if (memBytes == null) { Print($"ReadMemory(eip={eip:X8}) FAIL"); return false; }
-        var decoded = Disasm.Decode(memBytes, eip, 1, is32Bit: true);
-        if (decoded.Count == 0) { Print("Disasm: не удалось декодировать инструкцию по EIP"); return false; }
+        var decoded = Disasm.DecodeOne(memBytes, eip, is32Bit: true);
+        if (decoded == null) { Print("Disasm: не удалось декодировать инструкцию по EIP"); return false; }
 
-        ulong nextEip = eip + (ulong)decoded[0].Bytes.Length;
-        if (!Wow64SpinStep(pid, tid, nextEip)) return false;
+        var targets = StepTargets(decoded.Value, pid, regs.Value.Rsp, is32: true, into: true);
+        if (targets == null)
+        { Print($"WoW64: адрес перехода `{decoded.Value.Mnemonic}` статически неизвестен — `bp` + `g`"); return false; }
+        if (!Wow64SpinStep(pid, tid, targets.ToArray())) return false;
 
         // После остановки — печатаем краткую сводку (полноценного KdTrap-event
         // не будет: мы остановились через SuspendThread, как при `open`).
@@ -1913,26 +2041,19 @@ internal static class Program
     /// </summary>
     private static bool Wow64SpinStep(uint pid, uint tid, params ulong[] targetAddrs)
     {
+        targetAddrs = targetAddrs.Distinct().ToArray();
         if (targetAddrs.Length == 0) return false;
-        var spin = new byte[] { 0xEB, 0xFE };
-        var saved = new Dictionary<ulong, byte[]>();
 
-        foreach (var addr in targetAddrs)
+        // Сначала читаем оригиналы ВСЕХ адресов, потом пишем. Если читать перед каждой
+        // записью, то при совпадающих/соседних адресах (jcc на следующую инструкцию,
+        // target = next+1) «оригиналом» окажутся уже наши EB FE и восстановление
+        // навсегда оставит спин-петлю в коде.
+        var saved = SaveOriginals(pid, targetAddrs);
+        if (saved == null) return false;
+        if (!WriteSpinTraps(pid, saved))
         {
-            var orig = Client.ReadMemory(pid, addr, 2);
-            if (orig == null || orig.Length < 2)
-            {
-                Print($"WoW64: не смог прочитать байты по {FormatAddr(addr, true)}");
-                foreach (var kv in saved) Client.WriteMemory(pid, kv.Key, kv.Value);
-                return false;
-            }
-            saved[addr] = orig;
-            if (!Client.WriteMemory(pid, addr, spin))
-            {
-                Print($"WoW64: не смог записать EB FE по {FormatAddr(addr, true)}");
-                foreach (var kv in saved) Client.WriteMemory(pid, kv.Key, kv.Value);
-                return false;
-            }
+            RestoreOriginals(pid, saved);
+            return false;
         }
 
         Client.ResumeThread(tid);
@@ -1951,10 +2072,49 @@ internal static class Program
         }
 
         Client.SuspendThread(tid);
-        foreach (var kv in saved) Client.WriteMemory(pid, kv.Key, kv.Value);
+        RestoreOriginals(pid, saved);
 
         if (!hit) Print("WoW64: таймаут 5с — EIP не достиг target");
         return hit;
+    }
+
+    /// <summary>Читает по 2 байта с каждого адреса до установки ловушек. null — сбой чтения.</summary>
+    private static List<(ulong Addr, byte[] Orig)>? SaveOriginals(uint pid, IEnumerable<ulong> addrs)
+    {
+        var saved = new List<(ulong, byte[])>();
+        foreach (var addr in addrs)
+        {
+            var orig = Client.ReadMemory(pid, addr, 2);
+            if (orig == null || orig.Length < 2)
+            {
+                Print($"WoW64: не смог прочитать байты по {FormatAddr(addr, true)}");
+                return null;
+            }
+            saved.Add((addr, orig));
+        }
+        return saved;
+    }
+
+    private static bool WriteSpinTraps(uint pid, List<(ulong Addr, byte[] Orig)> saved)
+    {
+        var spin = new byte[] { 0xEB, 0xFE };
+        foreach (var (addr, _) in saved)
+        {
+            if (!Client.WriteMemory(pid, addr, spin))
+            {
+                Print($"WoW64: не смог записать EB FE по {FormatAddr(addr, true)}");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>Восстановление в обратном порядке: перекрывающиеся ловушки
+    /// (адреса через 1 байт) возвращаются к исходным байтам корректно.</summary>
+    private static void RestoreOriginals(uint pid, List<(ulong Addr, byte[] Orig)> saved)
+    {
+        for (int i = saved.Count - 1; i >= 0; i--)
+            Client.WriteMemory(pid, saved[i].Addr, saved[i].Orig);
     }
 
     private static void CmdSingleStep()
@@ -1978,10 +2138,21 @@ internal static class Program
     private static void CmdInterrupt()
     {
         if (!Require(Client.IsConnected, "не подключено")) return;
-        uint tid; lock (Sess.Lock) tid = Sess.CurrentTid;
+        uint pid, tid; bool isBreak;
+        lock (Sess.Lock) { pid = Sess.TargetPid; tid = Sess.CurrentTid; isBreak = Sess.IsBreak; }
         if (!Require(tid != 0, "TID не задан")) return;
-        if (Client.SuspendThread(tid)) Ok($"{Kw("suspended")} TID {Pid(tid)}");
-        else Err("SuspendThread FAIL");
+        if (isBreak) { Info("target уже остановлен"); return; }
+        if (!Client.SuspendThread(tid)) { Err("SuspendThread FAIL"); return; }
+        // Поток стоит в SUSPENDED, а не в хуке: дальше `g` = ResumeThread,
+        // `t` = SingleStep + ResumeThread (как после `open`).
+        var regs = pid != 0 ? Client.ReadRegisters(pid, tid) : null;
+        lock (Sess.Lock)
+        {
+            Sess.IsBreak = true; Sess.IsPausedViaSuspend = true; Sess.LastEventType = 0;
+            if (regs.HasValue) { Sess.LastRegs = regs.Value; Sess.LastRip = regs.Value.Rip; Sess.LastRsp = regs.Value.Rsp; }
+        }
+        Ok($"{Kw("suspended")} TID {Pid(tid)}" + (regs.HasValue ? $" at {Addr(regs.Value.Rip)}" : ""));
+        StartTrapFrameKeeper();
     }
 
     // ── Background event listener ────────────────────────────────────────
@@ -2022,10 +2193,6 @@ internal static class Program
 
     private static void OnDebugEvent(KF_DEBUG_EVENT ev)
     {
-        // Авто-очистка временных точек (Step Over / Step Out / Run-to-Cursor).
-        // Снимаем ДО Sess-update, чтобы в Sess.Breakpoints остались только пользовательские.
-        ClearTempBreakpoints();
-
         bool conditionFailed = false;
         BpRec? hitBp = null;
         lock (Sess.Lock)
@@ -2036,10 +2203,14 @@ internal static class Program
             Sess.LastRip = ev.Address;
             Sess.LastRsp = ev.Registers.Rsp;
             Sess.LastRegs = ev.Registers;
+            Sess.LastEventType = ev.Type;
+            Sess.LastEventAddr = ev.Address;
 
-            // Условные BP: ищем активную точку по адресу события и проверяем условие.
+            // Условные BP: только для события INT3 (а не, скажем, шага `t`, пришедшего
+            // на тот же адрес — иначе ложное условие молча отпустило бы шаг).
             // Драйвер декрементит RIP к адресу INT3 сам, поэтому матчим напрямую.
-            hitBp = Sess.Breakpoints.FirstOrDefault(b => b.Addr == ev.Address);
+            if (ev.Type == DbgEventType.Breakpoint)
+                hitBp = Sess.Breakpoints.FirstOrDefault(b => !b.IsTemp && b.Kind == "sw" && b.Addr == ev.Address);
             if (hitBp != null && hitBp.Condition != null)
             {
                 if (!Evaluator.TryEval(hitBp.Condition, out var cv) || cv == 0)
@@ -2050,10 +2221,16 @@ internal static class Program
         if (conditionFailed)
         {
             // Условие не сработало — тихо отпускаем поток дальше, без вывода события.
-            // Драйвер сам делает step-past 0xCC, поэтому ContinueDebugEvent(Run) достаточно.
-            Client.ContinueDebugEvent(ContinueMode.Run);
+            // Temp-точки (идущий step over/out) НЕ снимаем: шаг ещё не завершён.
+            // Поток стоит на 0xCC этой же BP — нужен StepPast, с Run он бы
+            // исполнил INT3 снова и зациклился на этой точке.
+            if (Client.ContinueDebugEvent(ContinueMode.StepPast))
+                lock (Sess.Lock) { Sess.IsBreak = false; Sess.LastEventType = 0; }
             return;
         }
+
+        // Авто-очистка временных точек (Step Over / Step Out / Run-to-Cursor).
+        ClearTempBreakpoints();
         string kind = ev.Type switch
         {
             DbgEventType.Breakpoint      => "BP",

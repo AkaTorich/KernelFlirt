@@ -42,20 +42,41 @@ public class Plugin : IKernelFlirtPlugin
         BuildUi();
 
         api.UI.AddMenuItem("Add _Bookmark at RIP", OnAddAtRip);
-        api.OnBreakStateEntered += () =>
-            Application.Current.Dispatcher.BeginInvoke(() => UpdateTarget());
+        _onBreak = () => Application.Current?.Dispatcher.BeginInvoke(() => UpdateTarget());
+        api.OnBreakStateEntered += _onBreak;
 
-        // Listen for notes added/edited/removed from disasm context menu
-        api.UI.OnNoteAdded += (addr, note) =>
-            Application.Current.Dispatcher.BeginInvoke(() => OnExternalNoteAdded(addr, note));
-        api.UI.OnNoteEdited += (addr, note) =>
-            Application.Current.Dispatcher.BeginInvoke(() => OnExternalNoteEdited(addr, note));
-        api.UI.OnNoteRemoved += addr =>
-            Application.Current.Dispatcher.BeginInvoke(() => OnExternalNoteRemoved(addr));
+        // Listen for notes added/edited/removed from disasm context menu.
+        // SetAddressAnnotation raises these synchronously on the UI thread — handle them
+        // inline there, otherwise the _syncing guard (set around our own
+        // SetAddressAnnotation calls) is already reset when a deferred handler runs, and
+        // our own annotations come back as "external" edits/removals.
+        _onNoteAdded = (addr, note) => OnUi(() => OnExternalNoteAdded(addr, note));
+        _onNoteEdited = (addr, note) => OnUi(() => OnExternalNoteEdited(addr, note));
+        _onNoteRemoved = addr => OnUi(() => OnExternalNoteRemoved(addr));
+        api.UI.OnNoteAdded += _onNoteAdded;
+        api.UI.OnNoteEdited += _onNoteEdited;
+        api.UI.OnNoteRemoved += _onNoteRemoved;
+    }
+
+    private Action? _onBreak;
+    private Action<ulong, string>? _onNoteAdded;
+    private Action<ulong, string>? _onNoteEdited;
+    private Action<ulong>? _onNoteRemoved;
+
+    private static void OnUi(Action action)
+    {
+        var d = Application.Current?.Dispatcher;
+        if (d == null) return;
+        if (d.CheckAccess()) action();
+        else d.BeginInvoke(action);
     }
 
     public void Shutdown()
     {
+        if (_onBreak != null) _api.OnBreakStateEntered -= _onBreak;
+        if (_onNoteAdded != null) _api.UI.OnNoteAdded -= _onNoteAdded;
+        if (_onNoteEdited != null) _api.UI.OnNoteEdited -= _onNoteEdited;
+        if (_onNoteRemoved != null) _api.UI.OnNoteRemoved -= _onNoteRemoved;
         SaveToDisk();
     }
 
@@ -174,9 +195,18 @@ public class Plugin : IKernelFlirtPlugin
         if (!string.IsNullOrEmpty(_currentTarget))
             SaveToDisk();
 
-        // Clear old annotations
-        foreach (var bm in _bookmarks)
-            _api.UI.SetAddressAnnotation(bm.Address, null);
+        // Bookmarks added before the first target was known have no file yet —
+        // carry them over instead of silently dropping them.
+        var pending = string.IsNullOrEmpty(_currentTarget) ? _bookmarks.ToList() : new List<Bookmark>();
+
+        // Clear old annotations (guarded: these removals are ours, not the user's)
+        _syncing = true;
+        try
+        {
+            foreach (var bm in _bookmarks)
+                _api.UI.SetAddressAnnotation(bm.Address, null);
+        }
+        finally { _syncing = false; }
         _bookmarks.Clear();
 
         // Switch to new target
@@ -186,8 +216,12 @@ public class Plugin : IKernelFlirtPlugin
         _savePath = Path.Combine(_pluginsDir, $"{cleanName}.bookmarks.json");
 
         LoadFromDisk();
+        foreach (var bm in pending)
+            if (!_bookmarks.Any(b => b.Address == bm.Address))
+                _bookmarks.Add(bm);
         SyncAnnotations();
         RefreshGrid();
+        if (pending.Count > 0) SaveToDisk();
     }
 
     private void RefreshGrid()
@@ -331,12 +365,15 @@ public class Plugin : IKernelFlirtPlugin
     private void SyncAnnotations()
     {
         _syncing = true;
-        foreach (var bm in _bookmarks)
+        try
         {
-            var text = string.IsNullOrEmpty(bm.Note) ? "[bookmark]" : bm.Note;
-            _api.UI.SetAddressAnnotation(bm.Address, text);
+            foreach (var bm in _bookmarks)
+            {
+                var text = string.IsNullOrEmpty(bm.Note) ? "[bookmark]" : bm.Note;
+                _api.UI.SetAddressAnnotation(bm.Address, text);
+            }
         }
-        _syncing = false;
+        finally { _syncing = false; }
         _api.UI.RefreshDisassembly();
     }
 
@@ -346,6 +383,8 @@ public class Plugin : IKernelFlirtPlugin
 
     private void SaveToDisk()
     {
+        // No target yet — nowhere to save (File.WriteAllText("") would just throw)
+        if (string.IsNullOrEmpty(_savePath)) return;
         try
         {
             var dtos = _bookmarks.Select(b => new BookmarkDto(

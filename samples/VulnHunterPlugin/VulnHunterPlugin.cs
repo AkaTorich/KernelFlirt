@@ -17,7 +17,7 @@ public class VulnHunterPlugin : IKernelFlirtPlugin
         _panel = new VulnHunterPanel(api);
 
         api.UI.AddToolPanel("VulnHunter", _panel);
-        api.UI.AddMenuItem("VulnHunter: Scan All Modules", () => _panel.StartMonitoring());
+        api.UI.AddMenuItem("VulnHunter: Scan All Modules", () => _panel.RunScanAll());
         api.UI.AddMenuItem("VulnHunter: Start Monitor", () => _panel.StartMonitoring());
         api.UI.AddMenuItem("VulnHunter: Stop Monitor", () => _panel.StopMonitoring());
 
@@ -34,6 +34,7 @@ public class VulnHunterPlugin : IKernelFlirtPlugin
 
     public void Shutdown()
     {
+        if (_api != null) _api.OnDebugEventFilter -= OnDebugEventFilter;
         _panel?.StopMonitoring();
         _api?.Log.Info("[VulnHunter] Plugin unloaded");
     }

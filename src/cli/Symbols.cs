@@ -75,7 +75,16 @@ internal sealed class SymbolService : IDisposable
     {
         if (!_initialized) return false;
         var key = StripExt(name);
-        if (_modules.ContainsKey(key)) return true;
+        if (_modules.TryGetValue(key, out var known))
+        {
+            if (known.Base == baseAddr) return true;
+            // Тот же модуль, но по другому адресу (новый target после detach/attach
+            // или другой ASLR-слот): старую регистрацию снимаем, иначе символы
+            // резолвились бы по чужой базе.
+            SymUnloadModule64(_hProc, known.Base);
+            _modules.Remove(key);
+            _pdbPaths.Remove(known.Base);
+        }
 
         string? pdbPath = null;
         var rsds = ReadRsdsFromTarget(pid, baseAddr);
@@ -95,7 +104,18 @@ internal sealed class SymbolService : IDisposable
         // не будет. Регистрируем только если действительно нашли PDB.
         if (pdbPath == null) return false;
 
-        ulong loaded = SymLoadModuleExW(_hProc, IntPtr.Zero, pdbPath, null,
+        // На этом адресе мог остаться модуль другого target'а — освобождаем место.
+        string? occupant = FindModuleName(baseAddr);
+        if (occupant != null)
+        {
+            SymUnloadModule64(_hProc, baseAddr);
+            _modules.Remove(occupant);
+            _pdbPaths.Remove(baseAddr);
+        }
+
+        // ModuleName = имя модуля, а не PDB: иначе dbghelp берёт имя из файла PDB
+        // (ntoskrnl.exe → ntkrnlmp, app.exe → app_x64), и `module!Name` не находится.
+        ulong loaded = SymLoadModuleExW(_hProc, IntPtr.Zero, pdbPath, key,
                                         baseAddr, (uint)size, IntPtr.Zero, 0);
         if (loaded == 0)
         {
@@ -120,7 +140,7 @@ internal sealed class SymbolService : IDisposable
 
     private bool VerifyPdbLoaded(ulong baseAddr, string name)
     {
-        // SymGetModuleInfoW заполнит SymType: PDB=4, DIA=11; всё что < PDB значит
+        // SymGetModuleInfoW заполнит SymType: SymPdb=3, SymDia=7; остальное значит
         // символы не прочитаны (Coff/Export/None/Deferred — для нас бесполезно).
         var mi = new IMAGEHLP_MODULEW64 { SizeOfStruct = (uint)Marshal.SizeOf<IMAGEHLP_MODULEW64>() };
         if (!SymGetModuleInfoW64(_hProc, baseAddr, ref mi))
@@ -174,9 +194,11 @@ internal sealed class SymbolService : IDisposable
         else if (magic == 0x10B) ddOffset = 24 + 96;    // PE32
         else return null;
 
-        // DataDirectory[6] — IMAGE_DIRECTORY_ENTRY_DEBUG
+        // DataDirectory[6] — IMAGE_DIRECTORY_ENTRY_DEBUG. NumberOfRvaAndSizes лежит
+        // прямо перед массивом; если записей меньше 7 — там уже не каталог, а заголовки секций.
         int debugDdOffset = ddOffset + 6 * 8;
-        if (debugDdOffset + 8 > pe.Length) return null;
+        if (debugDdOffset + 8 > pe.Length || debugDdOffset + 8 > 24 + optSize) return null;
+        if (BitConverter.ToUInt32(pe, ddOffset - 4) <= 6) return null;
 
         uint debugRva  = BitConverter.ToUInt32(pe, debugDdOffset);
         uint debugSize = BitConverter.ToUInt32(pe, debugDdOffset + 4);
@@ -205,7 +227,8 @@ internal sealed class SymbolService : IDisposable
             int nameStart = 24;
             int nameEnd = Array.IndexOf<byte>(raw, 0, nameStart);
             if (nameEnd < 0) nameEnd = raw.Length;
-            string pdbName = System.Text.Encoding.ASCII.GetString(raw, nameStart, nameEnd - nameStart);
+            // Имя PDB в RSDS записано в UTF-8; ASCII портил бы не-латинские имена.
+            string pdbName = System.Text.Encoding.UTF8.GetString(raw, nameStart, nameEnd - nameStart);
             pdbName = Path.GetFileName(pdbName);
 
             return new RsdsInfo { Guid = guid, Age = age, PdbName = pdbName };
@@ -424,10 +447,14 @@ internal sealed class SymbolService : IDisposable
     [DllImport("dbghelp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool SymInitializeW(IntPtr hProcess, string? userSearchPath, bool fInvadeProcess);
     [DllImport("dbghelp.dll")] private static extern bool SymCleanup(IntPtr hProcess);
-    [DllImport("dbghelp.dll", CharSet = CharSet.Unicode)]
+    // SetLastError = true обязателен: LoadModule отличает «уже загружен» (0 + ERROR_SUCCESS)
+    // от ошибки по GetLastWin32Error — без него читался бы код от прошлого P/Invoke.
+    [DllImport("dbghelp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern ulong SymLoadModuleExW(
         IntPtr hProcess, IntPtr hFile, string ImageName, string? ModuleName,
         ulong BaseOfDll, uint SizeOfDll, IntPtr Data, uint Flags);
+    [DllImport("dbghelp.dll", SetLastError = true)]
+    private static extern bool SymUnloadModule64(IntPtr hProcess, ulong BaseOfDll);
     [DllImport("dbghelp.dll", CharSet = CharSet.Unicode)]
     private static extern bool SymFromAddrW(IntPtr hProcess, ulong Address, ref ulong Displacement, IntPtr Symbol);
     [DllImport("dbghelp.dll", CharSet = CharSet.Unicode)]

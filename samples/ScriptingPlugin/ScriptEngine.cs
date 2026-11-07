@@ -66,12 +66,29 @@ Func<string, ulong> Reg = (name) => {
     return _r?.Value ?? 0UL;
 };
 
+// Обещаны в подсказке панели и в справке для ИИ; ReadRegisters всегда отдаёт
+// 64-битные имена (RIP/RSP) и для 32-битной цели
+ulong RIP => Reg(""RIP"");
+ulong RSP => Reg(""RSP"");
+
 Func<ulong, string> Sym = (addr) => api.Symbols.ResolveAddress(addr);
 Func<string, ulong> Addr = (name) => api.Symbols.ResolveNameToAddress(name);
 ";
 
-    public ScriptEngine(IDebuggerApi api, Action<string> printCallback)
+    // Console.SetOut глобален для процесса, а у панели и у ИИ/MCP свои движки:
+    // параллельные запуски перехватывали бы вывод друг друга и могли навсегда оставить
+    // Console.Out на чужом StringWriter. Плюс гонка за _state при двух вызовах подряд.
+    private static readonly SemaphoreSlim RunLock = new(1, 1);
+
+    private readonly Action<string> _printCallback;
+    private readonly bool _capturePrint;
+
+    /// <param name="capturePrint">true — вывод print() также попадает в возвращаемый результат
+    /// (нужно ИИ/MCP: иначе их скрипты печатают в журнал, а результат приходит пустым).</param>
+    public ScriptEngine(IDebuggerApi api, Action<string> printCallback, bool capturePrint = false)
     {
+        _printCallback = printCallback;
+        _capturePrint = capturePrint;
         _host = new PluginScriptHost
         {
             api = api,
@@ -104,9 +121,20 @@ Func<string, ulong> Addr = (name) => api.Symbols.ResolveNameToAddress(name);
     {
         try
         {
+            await RunLock.WaitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return "Cancelled.";
+        }
+
+        try
+        {
             var outputCapture = new StringWriter();
             var originalOut = Console.Out;
             Console.SetOut(outputCapture);
+            if (_capturePrint)
+                _host.print = s => { lock (outputCapture) outputCapture.WriteLine(s); _printCallback(s); };
 
             try
             {
@@ -125,6 +153,8 @@ Func<string, ulong> Addr = (name) => api.Symbols.ResolveNameToAddress(name);
             finally
             {
                 Console.SetOut(originalOut);
+                // Обработчики событий, повешенные скриптом, печатают уже в обычный вывод
+                _host.print = _printCallback;
             }
 
             var sb = new StringBuilder();
@@ -149,6 +179,10 @@ Func<string, ulong> Addr = (name) => api.Symbols.ResolveNameToAddress(name);
         catch (Exception ex)
         {
             return $"Runtime error: {ex.GetType().Name}: {ex.Message}";
+        }
+        finally
+        {
+            RunLock.Release();
         }
     }
 

@@ -132,9 +132,16 @@ public class SignaturePanel : Grid
         ClearResults();
         Task.Run(() =>
         {
-            var scanner = new SignatureScanner(_api, _db);
-            var results = scanner.ScanMainModule();
-            Dispatcher.InvokeAsync(() => ShowResults(results));
+            try
+            {
+                var scanner = new SignatureScanner(_api, _db);
+                var results = scanner.ScanMainModule();
+                Dispatcher.InvokeAsync(() => ShowResults(results));
+            }
+            catch (Exception ex)
+            {
+                Dispatcher.InvokeAsync(() => _statusText.Text = $"Scan failed: {ex.Message}");
+            }
         });
     }
 
@@ -149,9 +156,16 @@ public class SignaturePanel : Grid
         ClearResults();
         Task.Run(() =>
         {
-            var scanner = new SignatureScanner(_api, _db);
-            var results = scanner.ScanAllModules();
-            Dispatcher.InvokeAsync(() => ShowResults(results));
+            try
+            {
+                var scanner = new SignatureScanner(_api, _db);
+                var results = scanner.ScanAllModules();
+                Dispatcher.InvokeAsync(() => ShowResults(results));
+            }
+            catch (Exception ex)
+            {
+                Dispatcher.InvokeAsync(() => _statusText.Text = $"Scan failed: {ex.Message}");
+            }
         });
     }
 

@@ -135,11 +135,18 @@ public sealed class FlirtPanel : Grid
 
         Task.Run(() =>
         {
-            var scanner = new FlirtScanner(_api, _index);
-            var results = scanner.ScanMainModule(
-                (current, total) => Dispatcher.InvokeAsync(() =>
-                    _statusText.Text = $"Scanning... {current}/{total} functions"));
-            Dispatcher.InvokeAsync(() => ShowResults(results));
+            try
+            {
+                var scanner = new FlirtScanner(_api, _index);
+                var results = scanner.ScanMainModule(
+                    (current, total) => Dispatcher.InvokeAsync(() =>
+                        _statusText.Text = $"Scanning... {current}/{total} functions"));
+                Dispatcher.InvokeAsync(() => ShowResults(results));
+            }
+            catch (Exception ex)
+            {
+                Dispatcher.InvokeAsync(() => _statusText.Text = $"Scan failed: {ex.Message}");
+            }
         });
     }
 
@@ -151,11 +158,18 @@ public sealed class FlirtPanel : Grid
 
         Task.Run(() =>
         {
-            var scanner = new FlirtScanner(_api, _index);
-            var results = scanner.ScanAllModules(
-                (current, total) => Dispatcher.InvokeAsync(() =>
-                    _statusText.Text = $"Scanning... {current}/{total} functions"));
-            Dispatcher.InvokeAsync(() => ShowResults(results));
+            try
+            {
+                var scanner = new FlirtScanner(_api, _index);
+                var results = scanner.ScanAllModules(
+                    (current, total) => Dispatcher.InvokeAsync(() =>
+                        _statusText.Text = $"Scanning... {current}/{total} functions"));
+                Dispatcher.InvokeAsync(() => ShowResults(results));
+            }
+            catch (Exception ex)
+            {
+                Dispatcher.InvokeAsync(() => _statusText.Text = $"Scan failed: {ex.Message}");
+            }
         });
     }
 

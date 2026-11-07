@@ -170,8 +170,11 @@ public class AiChatPanel : Grid
         if (dlg.ShowDialog() == true)
         {
             _settings.Save();
-            // Sync UI
+            // Sync UI. Без отписки OnProviderChanged затёр бы введённые в диалоге
+            // Endpoint/Model значениями пресета (у "Custom" — пустым адресом).
+            _providerCombo.SelectionChanged -= OnProviderChanged;
             _providerCombo.SelectedItem = _settings.ProviderName;
+            _providerCombo.SelectionChanged += OnProviderChanged;
             _modelBox.Text = _settings.Model;
             _chkRegisters.IsChecked = _settings.IncludeRegisters;
             _chkDisasm.IsChecked = _settings.IncludeDisasm;
@@ -220,6 +223,25 @@ public class AiChatPanel : Grid
         _inputBox.Text = "";
         SetStreaming(true);
 
+        try
+        {
+            await RunChatTurnAsync(text);
+        }
+        catch (Exception ex)
+        {
+            // async void: необработанное исключение уронило бы приложение
+            // и оставило панель в состоянии "идёт ответ"
+            AppendSystem($"Error: {ex.Message}");
+        }
+        finally
+        {
+            _currentAssistantPara = null;
+            SetStreaming(false);
+        }
+    }
+
+    private async Task RunChatTurnAsync(string text)
+    {
         // Collect debug context
         string context = "";
         try
@@ -351,8 +373,6 @@ public class AiChatPanel : Grid
             // Continue loop — send tool results back to AI for next response
         }
 
-        _currentAssistantPara = null;
-        SetStreaming(false);
         Dispatcher.Invoke(() =>
         {
             // If we hit the limit without a final text answer, notify user
@@ -380,6 +400,12 @@ public class AiChatPanel : Grid
             totalChars -= _history[0].Content.Length;
             _history.RemoveAt(0);
         }
+
+        // История не должна начинаться с осиротевших tool-результатов или ответа
+        // ассистента с tool_calls без своих результатов: OpenAI и Anthropic отвечают
+        // на такое 400 — и каждый следующий запрос чата падал бы.
+        while (_history.Count > 0 && _history[0].Role != "user")
+            _history.RemoveAt(0);
     }
 
     private void SetStreaming(bool streaming)

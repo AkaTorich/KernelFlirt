@@ -29,7 +29,19 @@
 static PVOID KfGetTrapFrame(PETHREAD thread)
 {
     PVOID pKThread = (PVOID)thread;
-    return *(PVOID *)((UCHAR *)pKThread + KTHREAD_TRAPFRAME_OFFSET);
+    PVOID tf;
+
+    /* У завершающегося потока стек ядра может быть уже снят; KTRAP_FRAME
+     * на неотображённой странице ядра — синий экран, __try не спасает.
+     * Поэтому проверяем страницы так же, как registers.c. */
+    if (PsIsThreadTerminating(thread))
+        return NULL;
+    tf = *(PVOID *)((UCHAR *)pKThread + KTHREAD_TRAPFRAME_OFFSET);
+    if ((ULONG_PTR)tf < 0xFFFF800000000000ULL ||
+        !MmIsAddressValid(tf) ||
+        !MmIsAddressValid((UCHAR *)tf + TF_DR7 + 7))
+        return NULL;
+    return tf;
 }
 
 /* Breakpoint tracking */
@@ -52,6 +64,8 @@ typedef struct _KF_BP_ENTRY {
 static KF_BP_ENTRY g_Breakpoints[KF_MAX_BREAKPOINTS];
 static ULONG       g_NextHandle = 1;
 static KSPIN_LOCK  g_BpLock;
+
+BOOLEAN KfFindSwBpOrigByte(ULONG64 address, ULONG pid, PUCHAR origByte);
 
 /*
  * Состояния g_BpInitState:
@@ -100,6 +114,66 @@ static ULONG KfFindFreeSlot(void)
     return (ULONG)-1;
 }
 
+/*
+ * Слот занимается ДО записи INT3/DR7/PAGE_GUARD. Раньше слот искали после:
+ * когда таблица была полна, точка уже стояла в памяти, но не попадала в
+ * таблицу — её нельзя было снять, а INT3 ронял процесс.
+ * Занятый слот помечен типом KF_BP_RESERVED и Handle=0, поэтому его не
+ * находят ни поиск исходного байта, ни снятие по номеру.
+ */
+#define KF_BP_RESERVED  0xFFFFFFFF
+
+static ULONG KfReserveSlot(void)
+{
+    KIRQL oldIrql;
+    ULONG slot;
+
+    KfBpInit();
+    KeAcquireSpinLock(&g_BpLock, &oldIrql);
+    slot = KfFindFreeSlot();
+    if (slot != (ULONG)-1) {
+        RtlZeroMemory(&g_Breakpoints[slot], sizeof(KF_BP_ENTRY));
+        g_Breakpoints[slot].Type   = KF_BP_RESERVED;
+        g_Breakpoints[slot].Active = TRUE;
+    }
+    KeReleaseSpinLock(&g_BpLock, oldIrql);
+    return slot;
+}
+
+static void KfReleaseSlot(ULONG slot)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&g_BpLock, &oldIrql);
+    g_Breakpoints[slot].Active = FALSE;
+    KeReleaseSpinLock(&g_BpLock, oldIrql);
+}
+
+/* Выдать номер точке (0 не выдаётся — он означает «занятый слот»). */
+static ULONG KfNextHandleLocked(void)
+{
+    ULONG h = g_NextHandle++;
+    if (h == 0) h = g_NextHandle++;
+    return h;
+}
+
+/*
+ * Есть ли ещё одна активная SW-точка по тому же адресу (кроме слота skip).
+ * Две точки на одном адресе: снятие одной не должно стирать INT3 другой.
+ */
+static BOOLEAN KfOtherSwBpAtLocked(ULONG skip, ULONG64 address, ULONG pid)
+{
+    ULONG i;
+    for (i = 0; i < KF_MAX_BREAKPOINTS; i++) {
+        if (i == skip) continue;
+        if (g_Breakpoints[i].Active &&
+            g_Breakpoints[i].Type == KF_BP_SOFTWARE &&
+            g_Breakpoints[i].Address == address &&
+            (address >= 0xFFFF800000000000ULL || g_Breakpoints[i].ProcessId == pid))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* ================================================================== */
 /* Safe memory write via MDL (bypasses page protection)                */
 /* ================================================================== */
@@ -113,6 +187,8 @@ static NTSTATUS KfWriteProcessMemory(PEPROCESS process, ULONG64 address, PVOID b
     PVOID       targetAddr = (PVOID)address;
     ULONG       oldProtect = 0;
     SIZE_T      regionSize = size;
+    BOOLEAN     locked = FALSE;
+    BOOLEAN     protChanged = FALSE;
 
     KeStackAttachProcess(process, &apcState);
 
@@ -138,6 +214,7 @@ static NTSTATUS KfWriteProcessMemory(PEPROCESS process, ULONG64 address, PVOID b
             }
 
             MmProbeAndLockPages(mdl, UserMode, IoReadAccess);
+            locked = TRUE;
 
             mapped = MmMapLockedPagesSpecifyCache(
                 mdl, KernelMode, MmNonCached, NULL, FALSE, NormalPagePriority);
@@ -153,6 +230,8 @@ static NTSTATUS KfWriteProcessMemory(PEPROCESS process, ULONG64 address, PVOID b
             __leave;
         }
 
+        protChanged = TRUE;
+
         /*
          * Step 2: Direct write. We are KeStackAttach'd to the target process
          * and the page is now RWX (CoW created a private copy). Write directly.
@@ -160,21 +239,25 @@ static NTSTATUS KfWriteProcessMemory(PEPROCESS process, ULONG64 address, PVOID b
         ProbeForWrite((PVOID)(ULONG_PTR)address, size, 1);
         RtlCopyMemory((PVOID)(ULONG_PTR)address, buffer, size);
         status = STATUS_SUCCESS;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+    }
 
-        /* Step 3: Restore original protection */
+    /* Step 3: Restore original protection (also after a failed write) */
+    if (protChanged) {
         targetAddr = (PVOID)address;
         regionSize = size;
         ZwProtectVirtualMemory(
             ZwCurrentProcess(), &targetAddr, &regionSize,
             oldProtect, &oldProtect);
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-    }
 
+    /* MmUnlockPages на незапертом MDL — синий экран, а не исключение,
+     * поэтому снимаем замок только если MmProbeAndLockPages прошёл. */
     if (mapped) MmUnmapLockedPages(mapped, mdl);
     if (mdl) {
-        __try { MmUnlockPages(mdl); } __except(EXCEPTION_EXECUTE_HANDLER) {}
+        if (locked) MmUnlockPages(mdl);
         IoFreeMdl(mdl);
     }
 
@@ -273,89 +356,90 @@ static NTSTATUS KfSetSwBreakpoint(PKF_SET_BP_IN input, PULONG outHandle)
     ULONG       slot;
     UCHAR       int3 = 0xCC;
     UCHAR       origByte = 0;
+    BOOLEAN     alreadyArmed;
+    BOOLEAN     isKernel = (input->Address >= KERNEL_SPACE_START);
+
+    /* Пользовательский адрес: только канонический диапазон x64.
+     * Неканонический адрес (например 0x0000FFED00B86000) в MmCopyVirtualMemory
+     * даёт #GP в ядре — синий экран. */
+    if (!isKernel &&
+        (input->Address == 0 || input->Address >= 0x00007FFFFFFF0000ULL))
+        return STATUS_INVALID_PARAMETER;
+
+    /* Слот занимаем заранее — иначе при полной таблице INT3 оставался бы
+     * в памяти без записи о нём. */
+    slot = KfReserveSlot();
+    if (slot == (ULONG)-1)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    /* Точка на этом адресе уже стоит: в памяти уже 0xCC, и прочитать
+     * «исходный» байт нельзя — им окажется сам 0xCC, и снятие точки
+     * навсегда оставит INT3. Берём исходный байт из существующей записи. */
+    alreadyArmed = KfFindSwBpOrigByte(input->Address,
+                                      isKernel ? 4 : input->ProcessId, &origByte);
 
     /* Kernel-space breakpoint: use MDL-based write (no process attach).
      * IMPORTANT: No DbgPrint after writing 0xCC — the patched function
      * might BE DbgPrint, and calling it would hit our own INT3,
      * deadlocking the IOCTL thread in the hook handler. */
-    if (input->Address >= KERNEL_SPACE_START) {
-        status = KfReadKernelByte(input->Address, &origByte);
-        if (!NT_SUCCESS(status))
-            return status;
-
-        status = KfWriteKernelByte(input->Address, int3);
-        if (!NT_SUCCESS(status))
-            return status;
-
-        /* Record breakpoint */
-        KfBpInit();
-        KeAcquireSpinLock(&g_BpLock, &oldIrql);
-        slot = KfFindFreeSlot();
-        if (slot == (ULONG)-1) {
-            KeReleaseSpinLock(&g_BpLock, oldIrql);
-            /* Restore original byte on failure */
-            KfWriteKernelByte(input->Address, origByte);
-            return STATUS_INSUFFICIENT_RESOURCES;
+    if (isKernel) {
+        if (!alreadyArmed) {
+            status = KfReadKernelByte(input->Address, &origByte);
+            if (NT_SUCCESS(status))
+                status = KfWriteKernelByte(input->Address, int3);
+            if (!NT_SUCCESS(status)) {
+                KfReleaseSlot(slot);
+                return status;
+            }
         }
 
-        g_Breakpoints[slot].Active    = TRUE;
-        g_Breakpoints[slot].Handle    = g_NextHandle++;
+        KeAcquireSpinLock(&g_BpLock, &oldIrql);
+        g_Breakpoints[slot].Handle    = KfNextHandleLocked();
         g_Breakpoints[slot].ProcessId = 4; /* System PID for kernel BPs */
         g_Breakpoints[slot].ThreadId  = 0;
         g_Breakpoints[slot].Address   = input->Address;
-        g_Breakpoints[slot].Type      = KF_BP_SOFTWARE;
         g_Breakpoints[slot].OrigByte  = origByte;
-
+        g_Breakpoints[slot].Type      = KF_BP_SOFTWARE;
         *outHandle = g_Breakpoints[slot].Handle;
         KeReleaseSpinLock(&g_BpLock, oldIrql);
         return STATUS_SUCCESS;
     }
 
-    /* User-space breakpoint: original path */
-    status = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)input->ProcessId, &process);
-    if (!NT_SUCCESS(status))
-        return status;
+    /* User-space breakpoint */
+    if (!alreadyArmed) {
+        status = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)input->ProcessId, &process);
+        if (!NT_SUCCESS(status)) {
+            KfReleaseSlot(slot);
+            return status;
+        }
 
-    /* Read original byte */
-    __try {
-        status = KfReadProcessByte(process, input->Address, &origByte);
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-    }
+        /* Read original byte */
+        __try {
+            status = KfReadProcessByte(process, input->Address, &origByte);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
+        }
 
-    if (!NT_SUCCESS(status)) {
+        /* Write INT3 via MDL (bypasses PAGE_EXECUTE_READ) */
+        if (NT_SUCCESS(status))
+            status = KfWriteProcessMemory(process, input->Address, &int3, 1);
+
         ObDereferenceObject(process);
-        return status;
+
+        if (!NT_SUCCESS(status)) {
+            KfReleaseSlot(slot);
+            return status;
+        }
     }
 
-    /* Write INT3 via MDL (bypasses PAGE_EXECUTE_READ) */
-    status = KfWriteProcessMemory(process, input->Address, &int3, 1);
-
-    ObDereferenceObject(process);
-
-    if (!NT_SUCCESS(status))
-        return status;
-
-    /* Record breakpoint */
-    KfBpInit();
     KeAcquireSpinLock(&g_BpLock, &oldIrql);
-
-    slot = KfFindFreeSlot();
-    if (slot == (ULONG)-1) {
-        KeReleaseSpinLock(&g_BpLock, oldIrql);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    g_Breakpoints[slot].Active    = TRUE;
-    g_Breakpoints[slot].Handle    = g_NextHandle++;
+    g_Breakpoints[slot].Handle    = KfNextHandleLocked();
     g_Breakpoints[slot].ProcessId = input->ProcessId;
     g_Breakpoints[slot].ThreadId  = input->ThreadId;
     g_Breakpoints[slot].Address   = input->Address;
-    g_Breakpoints[slot].Type      = KF_BP_SOFTWARE;
     g_Breakpoints[slot].OrigByte  = origByte;
-
+    g_Breakpoints[slot].Type      = KF_BP_SOFTWARE;
     *outHandle = g_Breakpoints[slot].Handle;
-
     KeReleaseSpinLock(&g_BpLock, oldIrql);
     return STATUS_SUCCESS;
 }
@@ -411,17 +495,31 @@ static NTSTATUS KfSetHwBreakpoint(PKF_SET_BP_IN input, PULONG outHandle)
     PVOID       pTrapFrame;
     ULONG64     dr7;
 
+    /* Слот таблицы — заранее, чтобы при полной таблице не остался
+     * включённый в DR7 регистр без записи о нём. */
+    slot = KfReserveSlot();
+    if (slot == (ULONG)-1)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
     status = PsLookupThreadByThreadId((HANDLE)(ULONG_PTR)input->ThreadId, &thread);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        KfReleaseSlot(slot);
         return status;
+    }
+
+    /* Поток завершается — его стек ядра (а с ним и KTRAP_FRAME) может быть
+     * уже освобождён; обращение туда — синий экран, __try его не ловит. */
+    pTrapFrame = PsIsThreadTerminating(thread) ? NULL : KfGetTrapFrame(thread);
+    if (pTrapFrame == NULL ||
+        (ULONG_PTR)pTrapFrame < KERNEL_SPACE_START ||
+        !MmIsAddressValid(pTrapFrame) ||
+        !MmIsAddressValid((UCHAR *)pTrapFrame + TF_DR7 + 7)) {
+        ObDereferenceObject(thread);
+        KfReleaseSlot(slot);
+        return STATUS_UNSUCCESSFUL;
+    }
 
     __try {
-        pTrapFrame = KfGetTrapFrame(thread);
-        if (pTrapFrame == NULL) {
-            ObDereferenceObject(thread);
-            return STATUS_UNSUCCESSFUL;
-        }
-
         /* Read current DR7 */
         dr7 = TF_READ64(pTrapFrame, TF_DR7);
 
@@ -434,8 +532,8 @@ static NTSTATUS KfSetHwBreakpoint(PKF_SET_BP_IN input, PULONG outHandle)
         }
 
         if (hwSlot == (ULONG)-1) {
-            ObDereferenceObject(thread);
-            return STATUS_INSUFFICIENT_RESOURCES;
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            __leave;
         }
 
         /* Set the DR address in KTRAP_FRAME */
@@ -449,9 +547,11 @@ static NTSTATUS KfSetHwBreakpoint(PKF_SET_BP_IN input, PULONG outHandle)
         /* Enable local breakpoint (L0-L3 bit) */
         dr7 |= (1ULL << (hwSlot * 2));
 
-        /* Set condition and length in DR7 */
+        /* Set condition and length in DR7.
+         * Для точки на исполнение длина обязана быть 00 (1 байт) — иначе
+         * процессор считает сочетание недопустимым и точка не срабатывает. */
         condition = KfEncodeDr7Condition(input->Type);
-        lenBits   = KfEncodeDr7Length(input->Length);
+        lenBits   = (input->Type == KF_BP_HARDWARE) ? 0 : KfEncodeDr7Length(input->Length);
 
         {
             ULONG condOffset = 16 + hwSlot * 4;
@@ -473,29 +573,20 @@ static NTSTATUS KfSetHwBreakpoint(PKF_SET_BP_IN input, PULONG outHandle)
 
     ObDereferenceObject(thread);
 
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        KfReleaseSlot(slot);
         return status;
-
-    /* Record breakpoint */
-    KfBpInit();
-    KeAcquireSpinLock(&g_BpLock, &oldIrql);
-
-    slot = KfFindFreeSlot();
-    if (slot == (ULONG)-1) {
-        KeReleaseSpinLock(&g_BpLock, oldIrql);
-        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    g_Breakpoints[slot].Active    = TRUE;
-    g_Breakpoints[slot].Handle    = g_NextHandle++;
+    /* Record breakpoint */
+    KeAcquireSpinLock(&g_BpLock, &oldIrql);
+    g_Breakpoints[slot].Handle    = KfNextHandleLocked();
     g_Breakpoints[slot].ProcessId = input->ProcessId;
     g_Breakpoints[slot].ThreadId  = input->ThreadId;
     g_Breakpoints[slot].Address   = input->Address;
-    g_Breakpoints[slot].Type      = input->Type;
     g_Breakpoints[slot].HwSlot    = hwSlot;
-
+    g_Breakpoints[slot].Type      = input->Type;
     *outHandle = g_Breakpoints[slot].Handle;
-
     KeReleaseSpinLock(&g_BpLock, oldIrql);
     return STATUS_SUCCESS;
 }
@@ -521,7 +612,10 @@ static NTSTATUS KfOpenProcessHandle(ULONG pid, PHANDLE procHandle)
     OBJECT_ATTRIBUTES oa;
     CLIENT_ID cid;
 
-    InitializeObjectAttributes(&oa, NULL, 0, NULL, NULL);
+    /* OBJ_KERNEL_HANDLE: без него дескриптор с PROCESS_ALL_ACCESS попадал
+     * в таблицу дескрипторов вызывающего процесса (ретранслятора), где его
+     * мог закрыть или подменить пользовательский код. */
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     cid.UniqueProcess = (HANDLE)(ULONG_PTR)pid;
     cid.UniqueThread  = NULL;
 
@@ -535,9 +629,16 @@ static NTSTATUS KfSetMemoryBreakpoint(PKF_SET_BP_IN input, PULONG outHandle)
     PVOID       baseAddr;
     SIZE_T      regionSize;
     ULONG       oldProtect = 0;
-    ULONG       newProtect;
+    ULONG       newProtect = 0;
     KIRQL       oldIrql;
     ULONG       slot;
+
+    if (input->Address == 0 || input->Address >= 0x00007FFFFFFF0000ULL)
+        return STATUS_INVALID_PARAMETER;
+
+    slot = KfReserveSlot();
+    if (slot == (ULONG)-1)
+        return STATUS_INSUFFICIENT_RESOURCES;
 
     /* Page-align the address */
     baseAddr   = (PVOID)(input->Address & ~0xFFFULL);
@@ -548,30 +649,47 @@ static NTSTATUS KfSetMemoryBreakpoint(PKF_SET_BP_IN input, PULONG outHandle)
     if (!NT_SUCCESS(status)) {
         DbgPrint("[KernelFlirt] MemBP: Failed to open PID %u: 0x%08X\n",
                  input->ProcessId, status);
+        KfReleaseSlot(slot);
         return status;
     }
 
-    /* Query current protection first by attempting a protect-and-revert */
-    /* Set PAGE_GUARD on the page */
-    /* We need to know the current protection to add PAGE_GUARD to it */
-    /* First try: protect with PAGE_EXECUTE_READWRITE | PAGE_GUARD */
-    newProtect = PAGE_EXECUTE_READWRITE | PAGE_GUARD;
+    /*
+     * PAGE_GUARD добавляется к СОБСТВЕННОЙ защите страницы.
+     * Раньше ставилось PAGE_EXECUTE_READWRITE|PAGE_GUARD, а при отказе —
+     * PAGE_READWRITE|PAGE_GUARD: после первого срабатывания (guard разовый)
+     * страница кода оставалась без права исполнения (процесс падал), а
+     * страница данных — открытой на запись и исполнение.
+     */
+    {
+        static PFN_ZwQueryVirtualMemory pfnQuery = NULL;
+        KF_MEMORY_BASIC_INFORMATION mbi;
+        SIZE_T retLen = 0;
 
-    status = ZwProtectVirtualMemory(procHandle, &baseAddr, &regionSize,
-                                     newProtect, &oldProtect);
-    if (!NT_SUCCESS(status)) {
-        /* Fallback: try PAGE_READWRITE | PAGE_GUARD */
-        baseAddr   = (PVOID)(input->Address & ~0xFFFULL);
-        regionSize = 0x1000;
-        newProtect = PAGE_READWRITE | PAGE_GUARD;
+        if (!pfnQuery) {
+            UNICODE_STRING name;
+            RtlInitUnicodeString(&name, L"ZwQueryVirtualMemory");
+            pfnQuery = (PFN_ZwQueryVirtualMemory)MmGetSystemRoutineAddress(&name);
+        }
+        if (pfnQuery &&
+            NT_SUCCESS(pfnQuery(procHandle, baseAddr, 0 /* MemoryBasicInformation */,
+                                &mbi, sizeof(mbi), &retLen)) &&
+            mbi.State == MEM_COMMIT &&
+            mbi.Protect != 0 && mbi.Protect != PAGE_NOACCESS) {
+            newProtect = mbi.Protect | PAGE_GUARD;
+        }
+    }
 
+    if (newProtect != 0) {
         status = ZwProtectVirtualMemory(procHandle, &baseAddr, &regionSize,
-                                         newProtect, &oldProtect);
+                                        newProtect, &oldProtect);
+    } else {
+        status = STATUS_INVALID_PAGE_PROTECTION;
     }
 
     if (!NT_SUCCESS(status)) {
         DbgPrint("[KernelFlirt] MemBP: ZwProtectVirtualMemory failed: 0x%08X\n", status);
         ZwClose(procHandle);
+        KfReleaseSlot(slot);
         return status;
     }
 
@@ -581,47 +699,16 @@ static NTSTATUS KfSetMemoryBreakpoint(PKF_SET_BP_IN input, PULONG outHandle)
     ZwClose(procHandle);
 
     /* Record breakpoint */
-    KfBpInit();
     KeAcquireSpinLock(&g_BpLock, &oldIrql);
-
-    slot = KfFindFreeSlot();
-    if (slot == (ULONG)-1) {
-        KeReleaseSpinLock(&g_BpLock, oldIrql);
-
-        /*
-         * Все слоты заняты — нужно откатить PAGE_GUARD на странице,
-         * иначе target огребёт STATUS_GUARD_PAGE_VIOLATION при первом
-         * обращении к этой странице, причём navсегда (пока процесс жив).
-         */
-        {
-            HANDLE   restoreHandle = NULL;
-            NTSTATUS rs;
-            PVOID    rb  = (PVOID)(input->Address & ~0xFFFULL);
-            SIZE_T   rsz = 0x1000;
-            ULONG    discard = 0;
-
-            rs = KfOpenProcessHandle(input->ProcessId, &restoreHandle);
-            if (NT_SUCCESS(rs)) {
-                ZwProtectVirtualMemory(restoreHandle, &rb, &rsz,
-                                       oldProtect, &discard);
-                ZwClose(restoreHandle);
-            }
-        }
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    g_Breakpoints[slot].Active      = TRUE;
-    g_Breakpoints[slot].Handle      = g_NextHandle++;
+    g_Breakpoints[slot].Handle      = KfNextHandleLocked();
     g_Breakpoints[slot].ProcessId   = input->ProcessId;
     g_Breakpoints[slot].ThreadId    = input->ThreadId;
     g_Breakpoints[slot].Address     = input->Address;
-    g_Breakpoints[slot].Type        = KF_BP_MEMORY;
     g_Breakpoints[slot].OrigProtect = oldProtect;
     g_Breakpoints[slot].PageBase    = (ULONG64)baseAddr;
     g_Breakpoints[slot].PageSize    = regionSize;
-
+    g_Breakpoints[slot].Type        = KF_BP_MEMORY;
     *outHandle = g_Breakpoints[slot].Handle;
-
     KeReleaseSpinLock(&g_BpLock, oldIrql);
     return STATUS_SUCCESS;
 }
@@ -727,13 +814,24 @@ KfRemoveBreakpoint(
 
     input = (PKF_REMOVE_BP_IN)Irp->AssociatedIrp.SystemBuffer;
 
+    /* Номер 0 не выдаётся — им помечены занятые на время установки слоты. */
+    if (input->Handle == 0) {
+        Irp->IoStatus.Information = 0;
+        return STATUS_NOT_FOUND;
+    }
+
     KfBpInit();
     KeAcquireSpinLock(&g_BpLock, &oldIrql);
 
     for (i = 0; i < KF_MAX_BREAKPOINTS; i++) {
         if (g_Breakpoints[i].Active && g_Breakpoints[i].Handle == input->Handle) {
 
-            if (g_Breakpoints[i].Type == KF_BP_SOFTWARE) {
+            if (g_Breakpoints[i].Type == KF_BP_SOFTWARE &&
+                KfOtherSwBpAtLocked(i, g_Breakpoints[i].Address, g_Breakpoints[i].ProcessId)) {
+                /* На этом адресе стоит ещё одна наша точка — INT3 оставляем,
+                 * просто убираем запись. */
+            }
+            else if (g_Breakpoints[i].Type == KF_BP_SOFTWARE) {
                 /* Restore original byte */
                 KeReleaseSpinLock(&g_BpLock, oldIrql);
 
@@ -840,7 +938,7 @@ BOOLEAN KfFindSwBpOrigByte(ULONG64 address, ULONG pid, PUCHAR origByte)
 
     if (!g_BpInitialized) return FALSE;
 
-    KeAcquireSpinLock(&g_BpLock, &oldIrql);
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) KeAcquireSpinLock(&g_BpLock, &oldIrql); else oldIrql = HIGH_LEVEL; /* выше DISPATCH блокировку брать нельзя — читаем без неё */
     for (i = 0; i < KF_MAX_BREAKPOINTS; i++) {
         if (g_Breakpoints[i].Active &&
             g_Breakpoints[i].Type == KF_BP_SOFTWARE &&
@@ -852,7 +950,7 @@ BOOLEAN KfFindSwBpOrigByte(ULONG64 address, ULONG pid, PUCHAR origByte)
             break;
         }
     }
-    KeReleaseSpinLock(&g_BpLock, oldIrql);
+    if (oldIrql != HIGH_LEVEL) KeReleaseSpinLock(&g_BpLock, oldIrql);
     return found;
 }
 
@@ -950,7 +1048,7 @@ BOOLEAN KfFindAnySwBpOrigByte(ULONG64 address, PUCHAR origByte)
 
     if (!g_BpInitialized) return FALSE;
 
-    KeAcquireSpinLock(&g_BpLock, &oldIrql);
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) KeAcquireSpinLock(&g_BpLock, &oldIrql); else oldIrql = HIGH_LEVEL; /* выше DISPATCH блокировку брать нельзя — читаем без неё */
     for (i = 0; i < KF_MAX_BREAKPOINTS; i++) {
         if (g_Breakpoints[i].Active &&
             g_Breakpoints[i].Type == KF_BP_SOFTWARE &&
@@ -960,6 +1058,6 @@ BOOLEAN KfFindAnySwBpOrigByte(ULONG64 address, PUCHAR origByte)
             break;
         }
     }
-    KeReleaseSpinLock(&g_BpLock, oldIrql);
+    if (oldIrql != HIGH_LEVEL) KeReleaseSpinLock(&g_BpLock, oldIrql);
     return found;
 }

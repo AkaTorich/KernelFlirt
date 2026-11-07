@@ -37,7 +37,8 @@ internal sealed class ExprEvaluator
     // ── Lexer ────────────────────────────────────────────────────────────
 
     private enum TokKind { Num, Ident, LParen, RParen, LBracket, RBracket,
-                           Plus, Minus, Star, Slash, Shl, Shr, And, Or, Xor, End }
+                           Plus, Minus, Star, Slash, Shl, Shr, And, Or, Xor,
+                           Eq, Ne, Lt, Gt, Le, Ge, LAnd, LOr, Not, Tilde, End }
 
     private readonly struct Tok
     {
@@ -67,13 +68,25 @@ internal sealed class ExprEvaluator
             if (c == '-') { _pos++; return new Tok(TokKind.Minus); }
             if (c == '*') { _pos++; return new Tok(TokKind.Star); }
             if (c == '/') { _pos++; return new Tok(TokKind.Slash); }
+            char n1 = _pos + 1 < _src.Length ? _src[_pos + 1] : '\0';
+            if (c == '&' && n1 == '&') { _pos += 2; return new Tok(TokKind.LAnd); }
+            if (c == '|' && n1 == '|') { _pos += 2; return new Tok(TokKind.LOr); }
             if (c == '&') { _pos++; return new Tok(TokKind.And); }
             if (c == '|') { _pos++; return new Tok(TokKind.Or); }
             if (c == '^') { _pos++; return new Tok(TokKind.Xor); }
-            if (c == '<' && _pos + 1 < _src.Length && _src[_pos + 1] == '<')
-            { _pos += 2; return new Tok(TokKind.Shl); }
-            if (c == '>' && _pos + 1 < _src.Length && _src[_pos + 1] == '>')
-            { _pos += 2; return new Tok(TokKind.Shr); }
+            if (c == '~') { _pos++; return new Tok(TokKind.Tilde); }
+            if (c == '<' && n1 == '<') { _pos += 2; return new Tok(TokKind.Shl); }
+            if (c == '>' && n1 == '>') { _pos += 2; return new Tok(TokKind.Shr); }
+            // Сравнения для условий точек останова (`bp X if rcx!=0`).
+            // Одиночный '=' — равенство, как в MASM-выражениях WinDbg.
+            if (c == '<' && n1 == '=') { _pos += 2; return new Tok(TokKind.Le); }
+            if (c == '>' && n1 == '=') { _pos += 2; return new Tok(TokKind.Ge); }
+            if (c == '<') { _pos++; return new Tok(TokKind.Lt); }
+            if (c == '>') { _pos++; return new Tok(TokKind.Gt); }
+            if (c == '=' && n1 == '=') { _pos += 2; return new Tok(TokKind.Eq); }
+            if (c == '=') { _pos++; return new Tok(TokKind.Eq); }
+            if (c == '!' && n1 == '=') { _pos += 2; return new Tok(TokKind.Ne); }
+            if (c == '!') { _pos++; return new Tok(TokKind.Not); }
 
             // 0x... — явный hex
             if (c == '0' && _pos + 1 < _src.Length && (_src[_pos + 1] == 'x' || _src[_pos + 1] == 'X'))
@@ -85,12 +98,15 @@ internal sealed class ExprEvaluator
                 return new Tok(TokKind.Num, v);
             }
 
-            // Идентификатор: [_a-zA-Z][_a-zA-Z0-9!]* — допускаем `!` для kernel32!CreateFileA.
+            // Идентификатор: [_a-zA-Z][_a-zA-Z0-9!]* — допускаем `!` для kernel32!CreateFileA,
+            // но только если за ним идёт имя: в `rcx!=0` это оператор `!=`.
             if (char.IsLetter(c) || c == '_')
             {
                 int s = _pos++;
                 while (_pos < _src.Length &&
-                       (char.IsLetterOrDigit(_src[_pos]) || _src[_pos] == '_' || _src[_pos] == '!'))
+                       (char.IsLetterOrDigit(_src[_pos]) || _src[_pos] == '_' ||
+                        (_src[_pos] == '!' && _pos + 1 < _src.Length &&
+                         (char.IsLetter(_src[_pos + 1]) || _src[_pos + 1] == '_'))))
                     _pos++;
                 return new Tok(TokKind.Ident, 0, _src[s.._pos]);
             }
@@ -129,17 +145,89 @@ internal sealed class ExprEvaluator
 
         private void Eat() => _cur = _lex.Next();
 
-        // expr := bitor
+        // Приоритеты как в C:
+        // expr := logor
+        // logor := logand ('||' logand)*
+        // logand := bitor ('&&' bitor)*
         // bitor := xor (('|') xor)*
         // xor := bitand (('^') bitand)*
-        // bitand := shift (('&') shift)*
+        // bitand := equality (('&') equality)*
+        // equality := relational (('==' | '=' | '!=') relational)*
+        // relational := shift (('<' | '>' | '<=' | '>=') shift)*
         // shift := add (('<<' | '>>') add)*
         // add := mul (('+' | '-') mul)*
         // mul := unary (('*' | '/') unary)*
-        // unary := '-' unary | atom
+        // unary := ('-' | '!' | '~') unary | atom
         // atom := num | ident | '(' expr ')' | '[' expr ']'
+        //
+        // && и || — с коротким замыканием: правая часть разбирается, но [mem]
+        // в ней не читается (`rcx==0 || [rcx]==5` не падает на чтении по нулю).
 
-        public ulong ParseExpr() => ParseBitOr();
+        private int _skip;   // > 0 — разбираем без чтения памяти (короткое замыкание)
+
+        public ulong ParseExpr() => ParseLogOr();
+
+        private ulong ParseLogOr()
+        {
+            var v = ParseLogAnd();
+            while (_cur.Kind == TokKind.LOr)
+            {
+                Eat();
+                bool skip = v != 0;
+                if (skip) _skip++;
+                var r = ParseLogAnd();
+                if (skip) _skip--;
+                v = (v != 0 || r != 0) ? 1UL : 0UL;
+            }
+            return v;
+        }
+
+        private ulong ParseLogAnd()
+        {
+            var v = ParseBitOr();
+            while (_cur.Kind == TokKind.LAnd)
+            {
+                Eat();
+                bool skip = v == 0;
+                if (skip) _skip++;
+                var r = ParseBitOr();
+                if (skip) _skip--;
+                v = (v != 0 && r != 0) ? 1UL : 0UL;
+            }
+            return v;
+        }
+
+        private ulong ParseEquality()
+        {
+            var v = ParseRelational();
+            while (_cur.Kind is TokKind.Eq or TokKind.Ne)
+            {
+                bool eq = _cur.Kind == TokKind.Eq; Eat();
+                var r = ParseRelational();
+                v = (eq ? v == r : v != r) ? 1UL : 0UL;
+            }
+            return v;
+        }
+
+        private ulong ParseRelational()
+        {
+            var v = ParseShift();
+            while (_cur.Kind is TokKind.Lt or TokKind.Gt or TokKind.Le or TokKind.Ge)
+            {
+                var op = _cur.Kind; Eat();
+                var r = ParseShift();
+                // Сравнение беззнаковое — адреса и значения регистров.
+                bool res = op switch
+                {
+                    TokKind.Lt => v < r,
+                    TokKind.Gt => v > r,
+                    TokKind.Le => v <= r,
+                    _          => v >= r,
+                };
+                v = res ? 1UL : 0UL;
+            }
+            return v;
+        }
 
         private ulong ParseBitOr()
         {
@@ -157,8 +245,8 @@ internal sealed class ExprEvaluator
 
         private ulong ParseBitAnd()
         {
-            var v = ParseShift();
-            while (_cur.Kind == TokKind.And) { Eat(); v &= ParseShift(); }
+            var v = ParseEquality();
+            while (_cur.Kind == TokKind.And) { Eat(); v &= ParseEquality(); }
             return v;
         }
 
@@ -205,6 +293,16 @@ internal sealed class ExprEvaluator
                 Eat();
                 return (ulong)(-(long)ParseUnary());
             }
+            if (_cur.Kind == TokKind.Not)
+            {
+                Eat();
+                return ParseUnary() == 0 ? 1UL : 0UL;
+            }
+            if (_cur.Kind == TokKind.Tilde)
+            {
+                Eat();
+                return ~ParseUnary();
+            }
             return ParseAtom();
         }
 
@@ -224,7 +322,7 @@ internal sealed class ExprEvaluator
                     var a = ParseExpr();
                     if (_cur.Kind != TokKind.RBracket) throw new FormatException("expected ']'");
                     Eat();
-                    return _outer.Deref(a);
+                    return _skip > 0 ? 0 : _outer.Deref(a);
                 case TokKind.Ident:
                     var name = _cur.Text!; Eat();
                     return _outer.ResolveIdent(name);
@@ -248,6 +346,13 @@ internal sealed class ExprEvaluator
         // module!symbol через dbghelp
         ulong sym = _syms.Lookup(name);
         if (sym != 0) return sym;
+        // Голое hex-число, начинающееся с буквы (`fffff801...`, `deadbeef`, `ffh`):
+        // лексер принимает его за идентификатор, раз первая буква — a..f.
+        var hex = name.EndsWith('h') || name.EndsWith('H') ? name[..^1] : name;
+        if (hex.Length > 0 && hex.Length <= 16 &&
+            ulong.TryParse(hex, System.Globalization.NumberStyles.AllowHexSpecifier,
+                           System.Globalization.CultureInfo.InvariantCulture, out ulong hv))
+            return hv;
         throw new FormatException($"unknown identifier: {name}");
     }
 

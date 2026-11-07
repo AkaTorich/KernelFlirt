@@ -90,7 +90,24 @@ public sealed class CfgBuilder
 
         // Read function code from memory
         var code = _api.Memory.ReadMemory(_api.TargetPid, functionAddress, maxSize);
-        if (code == null || code.Length == 0) return [];
+        if (code == null || code.Length == 0)
+        {
+            // The full window may cross into an unmapped page (function near the end of
+            // the code section) — then read page by page up to the first unreadable one.
+            var parts = new List<byte>();
+            ulong cur = functionAddress;
+            ulong end = functionAddress + maxSize;
+            while (cur < end)
+            {
+                uint chunk = (uint)Math.Min(0x1000 - (cur & 0xFFF), end - cur);
+                var part = _api.Memory.ReadMemory(_api.TargetPid, cur, chunk);
+                if (part == null || part.Length == 0) break;
+                parts.AddRange(part);
+                cur += chunk;
+            }
+            code = parts.ToArray();
+        }
+        if (code.Length == 0) return [];
 
         // Disassemble all instructions
         var instructions = Disassemble(code, functionAddress);
@@ -334,7 +351,8 @@ public sealed class CfgBuilder
         instr.IsRet = m is "ret" or "retn" or "retf";
         instr.IsUnconditionalJmp = m == "jmp";
 
-        instr.IsConditional = m.StartsWith('j') && m != "jmp" && m != "jmpe";
+        instr.IsConditional = (m.StartsWith('j') && m != "jmp" && m != "jmpe")
+                              || m is "loop" or "loope" or "loopne" or "loopz" or "loopnz";
 
         instr.IsBranch = instr.IsConditional || instr.IsUnconditionalJmp;
 
@@ -456,29 +474,29 @@ public sealed class CfgBuilder
     /// </summary>
     private static List<BasicBlock> FilterReachableBlocks(List<BasicBlock> blocks, ulong entryPoint)
     {
-        // Identify thunk/stub blocks that should be excluded from the graph
-        var thunkAddrs = new HashSet<ulong>();
-        foreach (var b in blocks)
-        {
-            // Single jmp [indirect] — IAT thunk
-            if (b.Instructions.Count == 1)
-            {
-                var instr = b.Instructions[0];
-                if (instr.IsUnconditionalJmp)
-                    thunkAddrs.Add(b.StartAddress);
-            }
-            // Short stub (1-3 instructions) ending with jmp, with resolved external symbol
-            if (b.Instructions.Count <= 3)
-            {
-                var last = b.Instructions[^1];
-                if (last.IsUnconditionalJmp && last.ResolvedSymbol != null && last.ResolvedSymbol.Contains('!'))
-                    thunkAddrs.Add(b.StartAddress);
-            }
-        }
-
         var blockByAddr = new Dictionary<ulong, BasicBlock>();
         foreach (var b in blocks)
             blockByAddr[b.StartAddress] = b;
+
+        // Identify thunk/stub blocks that should be excluded from the graph.
+        // A jmp whose direct target is a block of this function is ordinary control
+        // flow (if/else join, loop back-edge) — never a thunk. ResolvedSymbol is set for
+        // internal targets too ("mod!func+0x20"), so it alone does not mean "external".
+        var thunkAddrs = new HashSet<ulong>();
+        foreach (var b in blocks)
+        {
+            var last = b.Instructions[^1];
+            if (!last.IsUnconditionalJmp) continue;
+            bool internalTarget = last.BranchTarget != 0 && blockByAddr.ContainsKey(last.BranchTarget);
+            if (internalTarget) continue;
+
+            // Single jmp [indirect] — IAT thunk
+            if (b.Instructions.Count == 1)
+                thunkAddrs.Add(b.StartAddress);
+            // Short stub (1-3 instructions) ending with jmp, with resolved external symbol
+            else if (b.Instructions.Count <= 3 && last.ResolvedSymbol != null && last.ResolvedSymbol.Contains('!'))
+                thunkAddrs.Add(b.StartAddress);
+        }
 
         // BFS from entry point, skipping thunks
         var reachable = new HashSet<ulong>();
@@ -588,11 +606,13 @@ public sealed class CfgBuilder
                 continue;
             }
 
-            // Non-branch instruction at end of block — fall through to next block
-            if (i + 1 < blocks.Count)
+            // Non-branch instruction at end of block — fall through to the block that
+            // starts right after it. (Not blocks[i+1]: after reachability filtering the
+            // list has gaps, and the next list entry may be an unrelated block.)
+            var nextAddr = lastInstr.Address + (ulong)lastInstr.Size;
+            if (blockByAddr.ContainsKey(nextAddr))
             {
-                var nextBlock = blocks[i + 1];
-                block.Successors.Add(nextBlock.StartAddress);
+                block.Successors.Add(nextAddr);
                 block.EdgeTypes.Add(null); // fall-through
             }
         }

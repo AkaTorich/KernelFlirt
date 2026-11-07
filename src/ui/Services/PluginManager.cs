@@ -77,9 +77,10 @@ public class PluginManager
 
                 foreach (var type in pluginTypes)
                 {
+                    DebuggerApiAdapter? adapter = null;
                     try
                     {
-                        var adapter = apiFactory();
+                        adapter = apiFactory();
                         var plugin = (IKernelFlirtPlugin)Activator.CreateInstance(type)!;
                         OnPluginInitializing?.Invoke(plugin.Name);
                         plugin.Initialize(adapter);
@@ -94,6 +95,10 @@ public class PluginManager
                     }
                     catch (Exception ex)
                     {
+                        // Адаптер уже подписан на события менеджера, а плагин мог успеть
+                        // подписаться на события адаптера до исключения — без отключения
+                        // «незагруженный» плагин продолжал бы получать события и фильтры.
+                        if (adapter != null) adapter.Enabled = false;
                         _log($"[Plugins] Failed to initialize {type.Name}: {ex.Message}");
                     }
                 }
@@ -175,12 +180,12 @@ public class PluginManager
     public Action? SkipInstructionAction { get; set; }
     public Action? PauseAction { get; set; }
 
-    public void NotifyDebugEvent(PluginDebugEvent evt) => SafeInvoke(() => OnDebugEvent?.Invoke(evt));
-    public void NotifyConnected() => SafeInvoke(() => OnConnected?.Invoke());
-    public void NotifyDisconnected() => SafeInvoke(() => OnDisconnected?.Invoke());
-    public void NotifyBreakStateEntered() => SafeInvoke(() => OnBreakStateEntered?.Invoke());
-    public void NotifyBreakStateExited() => SafeInvoke(() => OnBreakStateExited?.Invoke());
-    public void NotifyBeforeRun() => SafeInvoke(() => OnBeforeRun?.Invoke());
+    public void NotifyDebugEvent(PluginDebugEvent evt) => SafeInvokeEach(OnDebugEvent, h => h(evt));
+    public void NotifyConnected() => SafeInvokeEach(OnConnected, h => h());
+    public void NotifyDisconnected() => SafeInvokeEach(OnDisconnected, h => h());
+    public void NotifyBreakStateEntered() => SafeInvokeEach(OnBreakStateEntered, h => h());
+    public void NotifyBreakStateExited() => SafeInvokeEach(OnBreakStateExited, h => h());
+    public void NotifyBeforeRun() => SafeInvokeEach(OnBeforeRun, h => h());
 
     /// <summary>
     /// Run debug event filters. Returns true if any plugin handled the event
@@ -206,9 +211,17 @@ public class PluginManager
         return false;
     }
 
-    private void SafeInvoke(Action action)
+    /// <summary>
+    /// Вызывает каждый подписчик отдельно: при вызове всей цепочки разом
+    /// исключение одного плагина обрывало доставку события остальным.
+    /// </summary>
+    private void SafeInvokeEach<T>(T? multicast, Action<T> invoke) where T : Delegate
     {
-        try { action(); }
-        catch (Exception ex) { _log($"[Plugins] Event handler error: {ex.Message}"); }
+        if (multicast == null) return;
+        foreach (var d in multicast.GetInvocationList())
+        {
+            try { invoke((T)d); }
+            catch (Exception ex) { _log($"[Plugins] Event handler error: {ex.Message}"); }
+        }
     }
 }

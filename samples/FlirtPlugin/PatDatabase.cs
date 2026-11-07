@@ -16,6 +16,12 @@ public sealed class PatSignature
 
     /// <summary>Total function length from the .pat entry (0 if unknown).</summary>
     public int TotalLength { get; init; }
+
+    /// <summary>Number of bytes after the leading pattern covered by <see cref="Crc16"/> (0 = no CRC).</summary>
+    public int CrcLength { get; init; }
+
+    /// <summary>IDA CRC16 of the <see cref="CrcLength"/> bytes following the leading pattern.</summary>
+    public ushort Crc16 { get; init; }
 }
 
 /// <summary>
@@ -49,24 +55,30 @@ public static class PatDatabase
     private static PatSignature? ParseLine(string line)
     {
         // Split into tokens by whitespace
-        var tokens = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var tokens = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (tokens.Length < 5) return null;
 
         // Token 0: hex pattern (pairs of hex chars or ".." for wildcard)
         var pattern = CompilePattern(tokens[0]);
         if (pattern.Length < 4) return null; // too short to be useful
 
-        // Token 1: CRC length (2 hex digits) — skip for v1
-        // Token 2: CRC16 (4 hex digits) — skip for v1
+        // Token 1: CRC length (2 hex digits), Token 2: CRC16 (4 hex digits)
+        if (!int.TryParse(tokens[1], NumberStyles.HexNumber, null, out int crcLength) ||
+            crcLength < 0 || crcLength > 0xFF)
+            return null;
+        if (!ushort.TryParse(tokens[2], NumberStyles.HexNumber, null, out ushort crc16))
+            return null;
 
-        // Token 3: totalLen:offset (e.g. "002F:0000")
+        // Token 3: total function length in hex. Both layouts are accepted:
+        //   IDA / GeneratePatFiles: "002F :0000 name"  (length and offset separate)
+        //   glued variant:          "002F:0000 name"
+        // In the first case ":0000" is token 4 and is skipped by the name loop below.
         int totalLength = 0;
-        if (tokens[3].Contains(':'))
-        {
-            var parts = tokens[3].Split(':');
-            if (parts.Length == 2)
-                int.TryParse(parts[0], NumberStyles.HexNumber, null, out totalLength);
-        }
+        var lenToken = tokens[3];
+        int colon = lenToken.IndexOf(':');
+        if (colon >= 0) lenToken = lenToken.Substring(0, colon);
+        if (!int.TryParse(lenToken, NumberStyles.HexNumber, null, out totalLength) || totalLength < 0)
+            totalLength = 0;
 
         // Token 4+: function name — first token that doesn't start with ^ or :
         // (^ = referenced name, : = local label)
@@ -95,8 +107,32 @@ public static class PatDatabase
         {
             Name = name,
             LeadingPattern = pattern,
-            TotalLength = totalLength
+            TotalLength = totalLength,
+            CrcLength = crcLength,
+            Crc16 = crc16
         };
+    }
+
+    /// <summary>
+    /// IDA FLIRT CRC16: poly 0x8408 (reflected CCITT), init 0xFFFF, final inversion,
+    /// result byte-swapped. Returns 0 for an empty range (as sigmake does).
+    /// </summary>
+    public static ushort ComputeCrc16(byte[] data, int offset, int length)
+    {
+        if (length == 0) return 0;
+        uint crc = 0xFFFF;
+        for (int n = 0; n < length; n++)
+        {
+            uint b = data[offset + n];
+            for (int i = 0; i < 8; i++)
+            {
+                if (((crc ^ b) & 1) != 0) crc = (crc >> 1) ^ 0x8408;
+                else crc >>= 1;
+                b >>= 1;
+            }
+        }
+        crc = ~crc & 0xFFFF;
+        return (ushort)(((crc << 8) | (crc >> 8)) & 0xFFFF);
     }
 
     private static short[] CompilePattern(string hex)
@@ -158,7 +194,9 @@ public sealed class PatSignatureIndex
             }
         }
 
-        if (first < 0 || second < 0)
+        // Match() only probes byte pairs (i < 8, j < 12) of the function, so a signature whose
+        // first concrete bytes lie further in would never be looked up — keep it unindexed.
+        if (first < 0 || second < 0 || first >= 8 || second >= 12)
         {
             _wildcardStart.Add(sig);
             return;
@@ -201,9 +239,9 @@ public sealed class PatSignatureIndex
                 {
                     foreach (var sig in bucket)
                     {
-                        if (MatchAt(functionBytes, sig.LeadingPattern))
+                        if (MatchAt(functionBytes, sig))
                         {
-                            if (best == null || sig.LeadingPattern.Length > best.LeadingPattern.Length)
+                            if (best == null || Score(sig) > Score(best))
                                 best = sig;
                         }
                     }
@@ -214,9 +252,9 @@ public sealed class PatSignatureIndex
         // Try wildcard-start signatures
         foreach (var sig in _wildcardStart)
         {
-            if (MatchAt(functionBytes, sig.LeadingPattern))
+            if (MatchAt(functionBytes, sig))
             {
-                if (best == null || sig.LeadingPattern.Length > best.LeadingPattern.Length)
+                if (best == null || Score(sig) > Score(best))
                     best = sig;
             }
         }
@@ -224,13 +262,26 @@ public sealed class PatSignatureIndex
         return best;
     }
 
-    private static bool MatchAt(byte[] data, short[] pattern)
+    /// <summary>Bytes actually verified by a signature: leading pattern + CRC-covered tail.</summary>
+    private static int Score(PatSignature sig) => sig.LeadingPattern.Length + sig.CrcLength;
+
+    private static bool MatchAt(byte[] data, PatSignature sig)
     {
+        var pattern = sig.LeadingPattern;
         if (pattern.Length > data.Length) return false;
         for (int i = 0; i < pattern.Length; i++)
         {
             if (pattern[i] < 0) continue; // wildcard
             if (data[i] != (byte)pattern[i]) return false;
+        }
+
+        // .pat CRC16 covers CrcLength bytes right after the leading pattern;
+        // without this check every function sharing the 32-byte prefix "matches".
+        if (sig.CrcLength > 0)
+        {
+            if (pattern.Length + sig.CrcLength > data.Length) return false;
+            if (PatDatabase.ComputeCrc16(data, pattern.Length, sig.CrcLength) != sig.Crc16)
+                return false;
         }
         return true;
     }

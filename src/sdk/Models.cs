@@ -95,7 +95,9 @@ public class PluginDebugEvent
 
     /// <summary>
     /// Set by plugin in OnDebugEventFilter to control how the process is continued.
-    /// 0=Run (default), 1=StepPast, 2=StepInto, 3=Handled (suppress AV + single-step).
+    /// 0 = default chosen by the host (StepPast for a software breakpoint, Run otherwise),
+    /// 1=StepPast, 2=StepInto, 3=Handled (suppress AV + single-step), 4=Trace
+    /// (see TraceRangeBase/TraceRangeEnd/TraceMaxSteps).
     /// </summary>
     public uint ContinueMode { get; set; }
 

@@ -118,7 +118,7 @@ public class VulnHunterPanel : DockPanel
     //  Scan
     // ═════════════════════════════════════════════════════════════════
 
-    private async void RunScanAll()
+    public async void RunScanAll()
     {
         if (!_api.IsConnected || _api.TargetPid == 0)
         {
@@ -129,16 +129,25 @@ public class VulnHunterPanel : DockPanel
         _scanResults.Clear();
         _statusText.Text = "Scanning all modules...";
 
-        uint pid = _api.TargetPid;
-        var results = await Task.Run(() => _scanner.ScanAllModules(pid));
+        try
+        {
+            uint pid = _api.TargetPid;
+            var results = await Task.Run(() => _scanner.ScanAllModules(pid));
 
-        foreach (var r in results)
-            _scanResults.Add(r);
+            foreach (var r in results)
+                _scanResults.Add(r);
 
-        int critical = results.Count(r => r.Danger == DangerLevel.Critical);
-        int high = results.Count(r => r.Danger == DangerLevel.High);
-        _statusText.Text = $"Found {results.Count} imports ({critical} critical, {high} high)";
-        _api.Log.Info($"[VulnHunter] Scan complete: {results.Count} dangerous imports found");
+            int critical = results.Count(r => r.Danger == DangerLevel.Critical);
+            int high = results.Count(r => r.Danger == DangerLevel.High);
+            _statusText.Text = $"Found {results.Count} imports ({critical} critical, {high} high)";
+            _api.Log.Info($"[VulnHunter] Scan complete: {results.Count} dangerous imports found");
+        }
+        catch (Exception ex)
+        {
+            // async void: an escaped exception would take down the host process
+            _statusText.Text = "Scan failed";
+            _api.Log.Error($"[VulnHunter] Scan failed: {ex.Message}");
+        }
     }
 
     private async void RunScanMain()
@@ -152,14 +161,22 @@ public class VulnHunterPanel : DockPanel
         _scanResults.Clear();
         _statusText.Text = "Scanning main module...";
 
-        uint pid = _api.TargetPid;
-        var results = await Task.Run(() => _scanner.ScanMainModule(pid));
+        try
+        {
+            uint pid = _api.TargetPid;
+            var results = await Task.Run(() => _scanner.ScanMainModule(pid));
 
-        foreach (var r in results)
-            _scanResults.Add(r);
+            foreach (var r in results)
+                _scanResults.Add(r);
 
-        _statusText.Text = $"Found {results.Count} imports in main module";
-        _api.Log.Info($"[VulnHunter] Main module scan: {results.Count} dangerous imports");
+            _statusText.Text = $"Found {results.Count} imports in main module";
+            _api.Log.Info($"[VulnHunter] Main module scan: {results.Count} dangerous imports");
+        }
+        catch (Exception ex)
+        {
+            _statusText.Text = "Scan failed";
+            _api.Log.Error($"[VulnHunter] Main module scan failed: {ex.Message}");
+        }
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -245,8 +262,22 @@ public class VulnHunterPanel : DockPanel
         {
             if (grid.SelectedItem is ScanResult r && _api.IsBreakState)
             {
-                _api.Memory.WriteRip(_api.TargetPid, _api.SelectedThreadId, r.Address);
-                _api.Log.Info($"[VulnHunter] RIP set to {r.Address:X16} ({r.Function} in {r.CallerModule})");
+                // r.Address is the IAT slot (data). The code to run is the function the
+                // slot points to — read the pointer (4 bytes for x86, 8 for x64).
+                int ptrSize = _api.Is32Bit ? 4 : 8;
+                var ptr = _api.Memory.ReadMemory(_api.TargetPid, r.Address, (uint)ptrSize);
+                if (ptr == null || ptr.Length < ptrSize)
+                {
+                    _api.Log.Warning($"[VulnHunter] Cannot read IAT entry at {r.Address:X}");
+                    return;
+                }
+                ulong target = ptrSize == 8 ? BitConverter.ToUInt64(ptr, 0) : BitConverter.ToUInt32(ptr, 0);
+                if (target == 0 || !_api.Memory.WriteRip(_api.TargetPid, _api.SelectedThreadId, target))
+                {
+                    _api.Log.Warning($"[VulnHunter] Failed to set RIP to {r.Function} (IAT {r.Address:X})");
+                    return;
+                }
+                _api.Log.Info($"[VulnHunter] RIP set to {target:X} ({r.Function} in {r.CallerModule})");
             }
         };
         ctx.Items.Add(miRip);
@@ -344,8 +375,15 @@ public class VulnHunterPanel : DockPanel
         foreach (var h in _runtimeHits)
             sb.AppendLine($"{h.Index},{h.Time},{h.ThreadId:X},{h.Function},{h.Danger},{h.DestHex},{h.SrcHex},{h.CopySize},{h.BufferText},{h.IsSuspicious},{h.CallChain}");
 
-        File.WriteAllText(dlg.FileName, sb.ToString());
-        _api.Log.Info($"[VulnHunter] Report exported to {dlg.FileName}");
+        try
+        {
+            File.WriteAllText(dlg.FileName, sb.ToString());
+            _api.Log.Info($"[VulnHunter] Report exported to {dlg.FileName}");
+        }
+        catch (Exception ex)
+        {
+            _api.Log.Error($"[VulnHunter] Export failed: {ex.Message}");
+        }
     }
 
     // ═════════════════════════════════════════════════════════════════

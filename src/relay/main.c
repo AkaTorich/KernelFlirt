@@ -7,10 +7,12 @@
  *     1. CMD channel  (first connection)  - normal IOCTLs (read memory, enum threads, etc.)
  *     2. DBG channel  (second connection) - debug event IOCTLs (WAIT_DEBUG_EVENT, CONTINUE)
  *
- *   Each channel dispatches every incoming request to a thread pool worker,
- *   so a blocking IOCTL (e.g. WAIT_DEBUG_EVENT) never blocks other requests
- *   on the same channel.  Responses are serialized via a per-channel
- *   CRITICAL_SECTION so they arrive in the same order as requests.
+ *   The CMD channel dispatches every incoming request to a thread pool worker;
+ *   the DBG channel is processed synchronously (see DbgChannelThread).
+ *   CMD responses are written whole under a per-channel CRITICAL_SECTION, but
+ *   workers may finish out of order — the protocol has no request id, so a
+ *   client must keep at most one request in flight per channel (both C#
+ *   clients do: SendIoctl* holds a lock across send + receive).
  *
  * Wire protocol (little-endian, same on both channels):
  *   Request:  [uint32 ioctl_code][uint32 input_size][byte[input_size] input_data]
@@ -23,6 +25,7 @@
 #include <ctype.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
 #include <tlhelp32.h>
 #include <winioctl.h>
@@ -54,9 +57,7 @@
 static HANDLE g_hDeviceCmd = INVALID_HANDLE_VALUE;  /* CMD channel handle */
 static HANDLE g_hDeviceDbg = INVALID_HANDLE_VALUE;  /* DBG channel handle */
 
-/* Track last created process so we can report exit code */
-static HANDLE g_hChildProcess = NULL;
-static DWORD  g_dwChildPid    = 0;
+/* Watches a created process and reports its exit code (param = process handle, owned by the watcher) */
 static DWORD WINAPI ChildExitWatcher(LPVOID param);
 
 static HANDLE OpenOneHandle(const char *label)
@@ -68,7 +69,10 @@ static HANDLE OpenOneHandle(const char *label)
         NULL, OPEN_EXISTING, 0, NULL);
 
     if (h == INVALID_HANDLE_VALUE) {
-        printf("[!] Failed to open %s for %s: %lu\n", KF_DEVICE_PATH, label, GetLastError());
+        DWORD err = GetLastError();
+        printf("[!] Failed to open %s for %s: %lu\n", KF_DEVICE_PATH, label, err);
+        if (err == ERROR_ACCESS_DENIED)
+            printf("[!] The driver accepts only elevated (Administrator) clients - run KfRelay as Administrator\n");
     } else {
         printf("[+] Driver handle opened (%s)\n", label);
     }
@@ -243,16 +247,18 @@ static BOOL HandleListDirectory(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, D
 /* Background thread: waits for child process to exit and prints exit code */
 static DWORD WINAPI ChildExitWatcher(LPVOID param)
 {
-    (void)param;
-    HANDLE h = g_hChildProcess;
-    DWORD pid = g_dwChildPid;
+    /* The handle is passed in and owned by this thread: a global handle would be
+       closed/replaced by the next CREATE_PROCESS while we are still waiting on it. */
+    HANDLE h = (HANDLE)param;
     if (!h) return 0;
+    DWORD pid = GetProcessId(h);
 
     WaitForSingleObject(h, INFINITE);
 
     DWORD exitCode = 0;
     GetExitCodeProcess(h, &exitCode);
     printf("[dbg] Process %lu exited with code: %lu (0x%lX)\n", pid, exitCode, exitCode);
+    CloseHandle(h);
     return 0;
 }
 
@@ -385,18 +391,14 @@ static BOOL HandleCreateProcess(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, D
         }
     }
 
-    /* Close previous child handle if any */
-    if (g_hChildProcess) {
-        CloseHandle(g_hChildProcess);
-        g_hChildProcess = NULL;
-    }
-    /* Keep process handle to monitor exit */
-    g_hChildProcess = pi.hProcess;
-    g_dwChildPid    = pi.dwProcessId;
     CloseHandle(pi.hThread);
 
-    /* Background thread to watch for process exit */
-    CreateThread(NULL, 0, ChildExitWatcher, NULL, 0, NULL);
+    /* Background thread to watch for process exit; it takes ownership of hProcess */
+    {
+        HANDLE hWatch = CreateThread(NULL, 0, ChildExitWatcher, pi.hProcess, 0, NULL);
+        if (hWatch) CloseHandle(hWatch);
+        else        CloseHandle(pi.hProcess);
+    }
 
     KF_CREATE_PROCESS_OUT *out = (KF_CREATE_PROCESS_OUT *)calloc(1, sizeof(KF_CREATE_PROCESS_OUT));
     if (!out) return FALSE;
@@ -486,7 +488,7 @@ static DWORD WINAPI StartServiceThread(LPVOID param)
             /* If this is a prepared-service start, activate deferred cleanup.
                We know it's prepared if g_pendingRestore has a matching serviceName. */
             if (g_pendingRestore.serviceName[0] &&
-                strcmp(g_pendingRestore.serviceName, ctx->serviceName) == 0 &&
+                _stricmp(g_pendingRestore.serviceName, ctx->serviceName) == 0 &&
                 !g_pendingRestore.active)
             {
                 /* Query PID */
@@ -494,12 +496,24 @@ static DWORD WINAPI StartServiceThread(LPVOID param)
                 DWORD needed = 0;
                 if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
                         (LPBYTE)&ssp, sizeof(ssp), &needed) && ssp.dwProcessId != 0) {
-                    g_pendingRestore.targetPid = ssp.dwProcessId;
-                    g_pendingRestore.active = TRUE;
-                    printf("[relay] Service PID=%lu — deferred cleanup activated\n",
-                           ssp.dwProcessId);
-                    HANDLE hRestore = CreateThread(NULL, 0, DeferredRestoreThread, NULL, 0, NULL);
-                    if (hRestore) CloseHandle(hRestore);
+                    /* Hand a private snapshot to the cleanup thread: the global may be
+                       overwritten by the next prepare while this process still runs. */
+                    PENDING_RESTORE *snap = (PENDING_RESTORE *)malloc(sizeof(PENDING_RESTORE));
+                    if (snap) {
+                        *snap = g_pendingRestore;
+                        snap->targetPid = ssp.dwProcessId;
+                        snap->active = TRUE;
+                        memset(&g_pendingRestore, 0, sizeof(g_pendingRestore));
+                        printf("[relay] Service PID=%lu — deferred cleanup activated\n",
+                               ssp.dwProcessId);
+                        HANDLE hRestore = CreateThread(NULL, 0, DeferredRestoreThread, snap, 0, NULL);
+                        if (hRestore) CloseHandle(hRestore);
+                        else {
+                            printf("[relay] WARNING: deferred cleanup thread failed: %lu\n",
+                                   GetLastError());
+                            free(snap);
+                        }
+                    }
                 } else {
                     /* StartServiceA returned but no PID — restore ImagePath now */
                     printf("[relay] No PID after start — restoring ImagePath immediately\n");
@@ -539,47 +553,47 @@ static BOOL PatchFileByteAt(const char *filePath, ULONG fileOffset,
 
 static DWORD WINAPI DeferredRestoreThread(LPVOID param)
 {
-    (void)param;
-    HANDLE hProc = OpenProcess(SYNCHRONIZE, FALSE, g_pendingRestore.targetPid);
+    /* param = private PENDING_RESTORE snapshot (malloc'd), freed here */
+    PENDING_RESTORE *pr = (PENDING_RESTORE *)param;
+    if (!pr) return 0;
+    HANDLE hProc = OpenProcess(SYNCHRONIZE, FALSE, pr->targetPid);
     if (hProc) {
         WaitForSingleObject(hProc, INFINITE);
         CloseHandle(hProc);
     } else {
         Sleep(5000);
     }
-    if (g_pendingRestore.active) {
+    if (pr->active) {
         /* Restore service ImagePath if needed */
-        if (g_pendingRestore.serviceName[0] && g_pendingRestore.origImagePath[0]) {
+        if (pr->serviceName[0] && pr->origImagePath[0]) {
             SC_HANDLE scm2 = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
             if (scm2) {
-                SC_HANDLE svc2 = OpenServiceA(scm2, g_pendingRestore.serviceName,
+                SC_HANDLE svc2 = OpenServiceA(scm2, pr->serviceName,
                                                SERVICE_CHANGE_CONFIG);
                 if (svc2) {
                     ChangeServiceConfigA(svc2, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
-                        SERVICE_NO_CHANGE, g_pendingRestore.origImagePath,
+                        SERVICE_NO_CHANGE, pr->origImagePath,
                         NULL, NULL, NULL, NULL, NULL, NULL);
                     CloseServiceHandle(svc2);
                     printf("[relay] Deferred: restored ImagePath for %s\n",
-                           g_pendingRestore.serviceName);
+                           pr->serviceName);
                 }
                 CloseServiceHandle(scm2);
             }
         }
 
-        if (g_pendingRestore.fileOffset != 0) {
-            PatchFileByteAt(g_pendingRestore.filePath,
-                            g_pendingRestore.fileOffset,
-                            g_pendingRestore.originalByte, NULL);
-            printf("[relay] Deferred byte restore in %s\n", g_pendingRestore.filePath);
-        } else if (g_pendingRestore.filePath[0]) {
-            if (DeleteFileA(g_pendingRestore.filePath))
-                printf("[relay] Cleaned up %s\n", g_pendingRestore.filePath);
+        if (pr->fileOffset != 0) {
+            PatchFileByteAt(pr->filePath, pr->fileOffset, pr->originalByte, NULL);
+            printf("[relay] Deferred byte restore in %s\n", pr->filePath);
+        } else if (pr->filePath[0]) {
+            if (DeleteFileA(pr->filePath))
+                printf("[relay] Cleaned up %s\n", pr->filePath);
             else
                 printf("[relay] WARNING: failed to delete %s: %lu\n",
-                       g_pendingRestore.filePath, GetLastError());
+                       pr->filePath, GetLastError());
         }
-        g_pendingRestore.active = FALSE;
     }
+    free(pr);
     return 0;
 }
 
@@ -638,13 +652,15 @@ static ULONG RvaToFileOffset(const char *filePath, ULONG rva)
 
     for (USHORT i = 0; i < numSections; i++) {
         ULONG secOff = sectionStart + i * 40;
-        ULONG secVirtSize, secVA, secRawSize, secRawPtr;
+        ULONG secHdr[4] = {0, 0, 0, 0}; /* VirtualSize, VirtualAddress, SizeOfRawData, PointerToRawData */
 
         SetFilePointer(hFile, secOff + 8, NULL, FILE_BEGIN);
-        ReadFile(hFile, &secVirtSize, 4, &br, NULL);
-        ReadFile(hFile, &secVA, 4, &br, NULL);
-        ReadFile(hFile, &secRawSize, 4, &br, NULL);
-        ReadFile(hFile, &secRawPtr, 4, &br, NULL);
+        if (!ReadFile(hFile, secHdr, sizeof(secHdr), &br, NULL) || br != sizeof(secHdr))
+            break;
+        ULONG secVirtSize = secHdr[0], secVA = secHdr[1];
+        ULONG secRawSize  = secHdr[2], secRawPtr = secHdr[3];
+        /* Some linkers leave VirtualSize = 0 — fall back to the raw size */
+        if (secVirtSize == 0) secVirtSize = secRawSize;
 
         if (rva >= secVA && rva < secVA + secVirtSize) {
             result = secRawPtr + (rva - secVA);
@@ -667,15 +683,19 @@ static BOOL PatchFileByteAt(const char *filePath, ULONG fileOffset,
     DWORD br = 0;
     SetFilePointer(hFile, fileOffset, NULL, FILE_BEGIN);
     UCHAR orig = 0;
-    ReadFile(hFile, &orig, 1, &br, NULL);
+    if (!ReadFile(hFile, &orig, 1, &br, NULL) || br != 1) {
+        /* Offset past EOF / read error: don't write, the "original" byte is unknown */
+        CloseHandle(hFile);
+        return FALSE;
+    }
 
     SetFilePointer(hFile, fileOffset, NULL, FILE_BEGIN);
-    WriteFile(hFile, &newByte, 1, &br, NULL);
+    BOOL ok = WriteFile(hFile, &newByte, 1, &br, NULL) && br == 1;
     FlushFileBuffers(hFile);
     CloseHandle(hFile);
 
     if (pOrigByte) *pOrigByte = orig;
-    return TRUE;
+    return ok;
 }
 
 /* Re-sign a driver file using PowerShell + self-signed test cert.
@@ -769,10 +789,12 @@ static BOOL HandleLoadDriver(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DWOR
     _snprintf(destPath, MAX_PATH, "%s\\System32\\drivers\\%s.sys", winDir, serviceName);
     destPath[MAX_PATH - 1] = '\0';
 
-    char ansiSrcPath[MAX_PATH] = {0};
-    WideCharToMultiByte(CP_ACP, 0, sysPath, -1, ansiSrcPath, MAX_PATH - 1, NULL, NULL);
+    /* Copy with the wide source path as received: a CP_ACP round-trip loses
+       characters outside the ANSI code page (e.g. Cyrillic on an English VM). */
+    WCHAR destPathW[MAX_PATH] = {0};
+    MultiByteToWideChar(CP_ACP, 0, destPath, -1, destPathW, MAX_PATH - 1);
 
-    if (!CopyFileA(ansiSrcPath, destPath, FALSE)) {
+    if (!CopyFileW(sysPath, destPathW, FALSE)) {
         printf("[relay] CopyFile to %s failed: %lu\n", destPath, GetLastError());
         return FALSE;
     }
@@ -784,8 +806,11 @@ static BOOL HandleLoadDriver(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DWOR
 
     if (entryRva != 0) {
         ULONG entryFileOffset = RvaToFileOffset(destPath, entryRva);
-        if (entryFileOffset != 0) {
-            PatchFileByteAt(destPath, entryFileOffset, 0xCC, &originalByte);
+        if (entryFileOffset != 0 &&
+            !PatchFileByteAt(destPath, entryFileOffset, 0xCC, &originalByte)) {
+            printf("[relay] Failed to patch entry at fileOff=0x%lX\n", entryFileOffset);
+            entryRva = 0; /* signal failure: nothing was patched */
+        } else if (entryFileOffset != 0) {
             printf("[relay] Patched entry RVA=0x%lX fileOff=0x%lX: 0x%02X -> 0xCC\n",
                    entryRva, entryFileOffset, originalByte);
 
@@ -928,12 +953,29 @@ static BOOL HandleStartDriver(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DWO
 
     printf("[relay] StartDriver: %s\n", serviceName);
 
-    /* Start in background thread (StartService blocks until DriverEntry returns) */
-    START_DRIVER_CTX *ctx = (START_DRIVER_CTX *)calloc(1, sizeof(START_DRIVER_CTX));
-    if (!ctx) return FALSE;
+    /* A service prepared by START_SERVICE (ImagePath -> _kfdebug copy) must be
+       started via StartServiceThread: it arms the deferred cleanup that restores
+       the original ImagePath and deletes the patched copy.  Without it the service
+       stays pointed at the EB FE copy and hangs at its entry on every later start. */
+    BOOL prepared = g_pendingRestore.serviceName[0] && !g_pendingRestore.active &&
+                    _stricmp(g_pendingRestore.serviceName, serviceName) == 0;
 
-    strncpy(ctx->serviceName, serviceName, sizeof(ctx->serviceName) - 1);
-    HANDLE hThread = CreateThread(NULL, 0, StartDriverThread, ctx, 0, NULL);
+    /* Start in background thread (StartService blocks until DriverEntry returns) */
+    void *ctx;
+    HANDLE hThread;
+    if (prepared) {
+        START_SERVICE_CTX *sctx = (START_SERVICE_CTX *)calloc(1, sizeof(START_SERVICE_CTX));
+        if (!sctx) return FALSE;
+        strncpy(sctx->serviceName, serviceName, sizeof(sctx->serviceName) - 1);
+        ctx = sctx;
+        hThread = CreateThread(NULL, 0, StartServiceThread, sctx, 0, NULL);
+    } else {
+        START_DRIVER_CTX *dctx = (START_DRIVER_CTX *)calloc(1, sizeof(START_DRIVER_CTX));
+        if (!dctx) return FALSE;
+        strncpy(dctx->serviceName, serviceName, sizeof(dctx->serviceName) - 1);
+        ctx = dctx;
+        hThread = CreateThread(NULL, 0, StartDriverThread, dctx, 0, NULL);
+    }
     if (hThread) {
         CloseHandle(hThread);
         printf("[relay] StartService dispatched in background\n");
@@ -1035,7 +1077,9 @@ static BOOL HandleWriteFile(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DWORD
     memcpy(&dataLen,  inputBuf + trailerOff + 4, 4);
 
     DWORD dataOff = trailerOff + 8;
-    if (dataOff + dataLen > inputSize) return FALSE;
+    /* dataOff <= inputSize here; compare against the remainder so a huge dataLen
+       from the client can't wrap the 32-bit sum and read past inputBuf */
+    if (dataLen > inputSize - dataOff) return FALSE;
 
     BOOL append = (flags & 1) != 0;
     DWORD creationDisposition = append ? OPEN_ALWAYS : CREATE_ALWAYS;
@@ -1175,8 +1219,10 @@ static BOOL HandleStopService(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DWO
         }
     } else {
         printf("[relay] Service %s stop requested, waiting...\n", svcName);
-        /* Wait for service to fully stop (up to 30 seconds) */
-        for (int i = 0; i < 60; i++) {
+        /* Wait for service to fully stop (up to 20 seconds).  Must stay well under the
+           clients' 30 s CMD read timeout: a reply that arrives after the client gave up
+           shifts every following reply on the CMD stream by one. */
+        for (int i = 0; i < 40; i++) {
             if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_STOPPED)
                 break;
             Sleep(500);
@@ -1189,6 +1235,76 @@ static BOOL HandleStopService(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DWO
     *ppOut = NULL;
     *pOutSize = 0;
     return ok;
+}
+
+static BOOL IsExistingFileA(const char *path)
+{
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/*
+ * Split a service ImagePath into the executable path and the argument tail.
+ * Handles quoted paths, unquoted paths containing spaces (resolved like SCM /
+ * CreateProcess: each space is tried as the end of the file name, also with
+ * ".exe" appended) and %VAR% references (ImagePath is REG_EXPAND_SZ).
+ * Output is bounded by exeCap.  *pArgs points into imagePath ("" if none).
+ */
+static void SplitImagePath(const char *imagePath, char *exe, size_t exeCap, const char **pArgs)
+{
+    char raw[MAX_PATH] = {0};
+    const char *p = imagePath;
+    const char *args = "";
+    BOOL addExe = FALSE;
+
+    if (*p == '"') {
+        p++;
+        const char *q = strchr(p, '"');
+        size_t n = q ? (size_t)(q - p) : strlen(p);
+        if (n >= sizeof(raw)) n = sizeof(raw) - 1;
+        memcpy(raw, p, n);
+        raw[n] = '\0';
+        args = q ? q + 1 : "";
+    } else {
+        const char *firstSp = strchr(p, ' ');
+        const char *end = firstSp ? firstSp : p + strlen(p);  /* fallback: first token */
+        const char *s = p;
+        for (;;) {
+            const char *sp = strchr(s, ' ');
+            const char *candEnd = sp ? sp : p + strlen(p);
+            size_t n = (size_t)(candEnd - p);
+            if (n < sizeof(raw) - 4) {
+                char cand[MAX_PATH], expanded[MAX_PATH];
+                memcpy(cand, p, n);
+                cand[n] = '\0';
+                DWORD r = ExpandEnvironmentStringsA(cand, expanded, MAX_PATH);
+                const char *test = (r && r <= MAX_PATH) ? expanded : cand;
+                char withExe[MAX_PATH + 4];
+                _snprintf(withExe, sizeof(withExe) - 1, "%s.exe", test);
+                withExe[sizeof(withExe) - 1] = '\0';
+                if (IsExistingFileA(test) || IsExistingFileA(withExe)) {
+                    addExe = !IsExistingFileA(test);
+                    end = candEnd;
+                    break;
+                }
+            }
+            if (!sp) break;
+            s = sp + 1;
+        }
+        size_t n = (size_t)(end - p);
+        if (n >= sizeof(raw)) n = sizeof(raw) - 1;
+        memcpy(raw, p, n);
+        raw[n] = '\0';
+        if (addExe && n + 4 < sizeof(raw)) strcat(raw, ".exe");
+        args = end;
+    }
+
+    DWORD r = ExpandEnvironmentStringsA(raw, exe, (DWORD)exeCap);
+    if (r == 0 || r > exeCap) {
+        strncpy(exe, raw, exeCap - 1);
+        exe[exeCap - 1] = '\0';
+    }
+    if (pArgs) *pArgs = args;
 }
 
 static BOOL HandleStartService(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DWORD *pOutSize)
@@ -1238,17 +1354,9 @@ static BOOL HandleStartService(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DW
             LPQUERY_SERVICE_CONFIGA cfg = (LPQUERY_SERVICE_CONFIGA)cfgBuf;
             if (cfg->lpBinaryPathName) {
                 strncpy(origImagePath, cfg->lpBinaryPathName, sizeof(origImagePath) - 1);
-                char *p = cfg->lpBinaryPathName;
-                if (*p == '"') {
-                    p++;
-                    char *q = strchr(p, '"');
-                    if (q) { strncpy(exePath, p, (size_t)(q - p)); exePath[q - p] = '\0'; }
-                    else strncpy(exePath, p, MAX_PATH - 1);
-                } else {
-                    char *sp = strchr(p, ' ');
-                    if (sp) { strncpy(exePath, p, (size_t)(sp - p)); exePath[sp - p] = '\0'; }
-                    else strncpy(exePath, p, MAX_PATH - 1);
-                }
+                /* Bounded split: the old strncpy(exePath, p, q - p) overflowed exePath
+                   for paths > MAX_PATH and cut unquoted "C:\Program Files\..." at the space */
+                SplitImagePath(origImagePath, exePath, MAX_PATH, NULL);
             }
         }
     }
@@ -1276,15 +1384,11 @@ static BOOL HandleStartService(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DW
             /* Reconstruct real ImagePath (with args) */
             char realImagePath[2048] = {0};
             {
-                char *argsStart = NULL;
-                if (origImagePath[0] == '"') {
-                    char *eq = strchr(origImagePath + 1, '"');
-                    if (eq) argsStart = eq + 1;
-                } else {
-                    argsStart = strchr(origImagePath, ' ');
-                }
+                char tmpExe[MAX_PATH];
+                const char *argsStart = "";
+                SplitImagePath(origImagePath, tmpExe, MAX_PATH, &argsStart);
                 _snprintf(realImagePath, sizeof(realImagePath) - 1, "\"%s\"%s",
-                          realPath, argsStart ? argsStart : "");
+                          realPath, argsStart);
             }
 
             /* Restore ImagePath in SCM */
@@ -1385,12 +1489,21 @@ static BOOL HandleStartService(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DW
         }
         DWORD br = 0;
         SetFilePointer(hFile, epFileOffset, NULL, FILE_BEGIN);
-        ReadFile(hFile, originalBytes, 2, &br, NULL);
-        BYTE spin[2] = {0xEB, 0xFE};
-        SetFilePointer(hFile, epFileOffset, NULL, FILE_BEGIN);
-        WriteFile(hFile, spin, 2, &br, NULL);
-        FlushFileBuffers(hFile);
+        BOOL patched = ReadFile(hFile, originalBytes, 2, &br, NULL) && br == 2;
+        if (patched) {
+            BYTE spin[2] = {0xEB, 0xFE};
+            SetFilePointer(hFile, epFileOffset, NULL, FILE_BEGIN);
+            patched = WriteFile(hFile, spin, 2, &br, NULL) && br == 2;
+            FlushFileBuffers(hFile);
+        }
         CloseHandle(hFile);
+        if (!patched) {
+            /* Unknown original bytes would be "restored" as garbage by the UI */
+            printf("[relay] Failed to patch entry in copy: %lu\n", GetLastError());
+            DeleteFileA(patchedPath);
+            CloseServiceHandle(svc); CloseServiceHandle(scm);
+            return FALSE;
+        }
     }
 
     printf("[relay] Entry RVA=0x%lX fileOff=0x%lX: %02X %02X -> EB FE\n",
@@ -1399,15 +1512,11 @@ static BOOL HandleStartService(BYTE *inputBuf, DWORD inputSize, BYTE **ppOut, DW
     /* ── Change service ImagePath to the patched copy ── */
     char newImagePath[2048] = {0};
     {
-        char *argsStart = NULL;
-        if (origImagePath[0] == '"') {
-            char *endQuote = strchr(origImagePath + 1, '"');
-            if (endQuote) argsStart = endQuote + 1;
-        } else {
-            argsStart = strchr(origImagePath, ' ');
-        }
+        char tmpExe[MAX_PATH];
+        const char *argsStart = "";
+        SplitImagePath(origImagePath, tmpExe, MAX_PATH, &argsStart);
         _snprintf(newImagePath, sizeof(newImagePath) - 1, "\"%s\"%s",
-                  patchedPath, argsStart ? argsStart : "");
+                  patchedPath, argsStart);
     }
 
     if (!ChangeServiceConfigA(svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
@@ -1614,13 +1723,31 @@ static BOOL TryHandlePseudoIoctl(DWORD ioctlCode, BYTE *inputBuf, DWORD inputSiz
 
 /* ── Per-request work item for thread pool ── */
 
+/*
+ * Per-channel state shared by ChannelLoop and its workers.  Lives on the heap
+ * and is reference-counted: a worker stuck in a long IOCTL may outlive
+ * ChannelLoop (it only waits 5 s), so the lock and flags must not be on
+ * ChannelLoop's stack.  The last Release frees it.
+ */
+typedef struct _CHANNEL_CTX {
+    SOCKET           client;
+    CRITICAL_SECTION sendLock;
+    volatile LONG    refs;      /* ChannelLoop + one per queued worker */
+    volatile LONG    shutdown;  /* set under sendLock; workers then never touch the socket */
+} CHANNEL_CTX;
+
+static void ChannelRelease(CHANNEL_CTX *ch)
+{
+    if (InterlockedDecrement(&ch->refs) == 0) {
+        DeleteCriticalSection(&ch->sendLock);
+        free(ch);
+    }
+}
+
 typedef struct _REQUEST_ITEM {
-    SOCKET      client;
+    CHANNEL_CTX *ch;
     HANDLE      hDevice;
     const char *tag;
-    CRITICAL_SECTION *pSendLock;
-    volatile LONG    *pActiveWorkers;
-    volatile LONG    *pShutdown;
 
     DWORD       ioctlCode;
     DWORD       inputSize;
@@ -1656,41 +1783,47 @@ static DWORD WINAPI RequestWorker(LPVOID param)
         outputSize = KF_MAX_BUFFER;
         outputBuf = (BYTE *)malloc(outputSize);
         if (!outputBuf) {
-            free(req->inputBuf);
-            free(req);
-            return 1;
+            /* Still answer: a request without a reply hangs the client forever */
+            success = FALSE;
+            win32Error = ERROR_NOT_ENOUGH_MEMORY;
+        } else {
+            success = DeviceIoControl(
+                req->hDevice,
+                req->ioctlCode,
+                req->inputBuf, req->inputSize,
+                outputBuf, outputSize,
+                &bytesReturned, NULL);
+
+            if (!success)
+                win32Error = GetLastError();
         }
-
-        success = DeviceIoControl(
-            req->hDevice,
-            req->ioctlCode,
-            req->inputBuf, req->inputSize,
-            outputBuf, outputSize,
-            &bytesReturned, NULL);
-
-        if (!success)
-            win32Error = GetLastError();
     }
 
-    /* Serialize the response on the socket — skip if channel is shutting down */
-    if (!*req->pShutdown) {
-        EnterCriticalSection(req->pSendLock);
+    /* Serialize the response on the socket — skip if channel is shutting down.
+       The flag is checked under the lock: ChannelLoop sets it under the same lock
+       before the socket is closed, so a late worker can never write into a closed
+       (and possibly reused) socket handle. */
+    EnterCriticalSection(&req->ch->sendLock);
+    if (!req->ch->shutdown) {
+        DWORD successFlag = success ? 1 : 0;
+        DWORD outLen = success ? bytesReturned : 0;
+
+        if (!SendAll(req->ch->client, &successFlag, 4) ||
+            !SendAll(req->ch->client, &win32Error, 4) ||
+            !SendAll(req->ch->client, &outLen, 4) ||
+            (outLen > 0 && !SendAll(req->ch->client, outputBuf, outLen)))
         {
-            DWORD successFlag = success ? 1 : 0;
-            DWORD outLen = success ? bytesReturned : 0;
-
-            SendAll(req->client, &successFlag, 4);
-            SendAll(req->client, &win32Error, 4);
-            SendAll(req->client, &outLen, 4);
-            if (outLen > 0)
-                SendAll(req->client, outputBuf, outLen);
+            /* A partial frame desyncs the stream: drop the connection so the
+               reader loop ends and the client sees a clean disconnect. */
+            req->ch->shutdown = 1;
+            shutdown(req->ch->client, SD_BOTH);
         }
-        LeaveCriticalSection(req->pSendLock);
     }
+    LeaveCriticalSection(&req->ch->sendLock);
 
     free(req->inputBuf);
     free(outputBuf);
-    InterlockedDecrement(req->pActiveWorkers);
+    ChannelRelease(req->ch);
     free(req);
     return 0;
 }
@@ -1702,10 +1835,11 @@ static DWORD WINAPI RequestWorker(LPVOID param)
  */
 static void ChannelLoop(SOCKET client, HANDLE hDevice, const char *tag)
 {
-    CRITICAL_SECTION sendLock;
-    volatile LONG activeWorkers = 0;
-    volatile LONG shutdown = 0;
-    InitializeCriticalSection(&sendLock);
+    CHANNEL_CTX *ch = (CHANNEL_CTX *)calloc(1, sizeof(CHANNEL_CTX));
+    if (!ch) return;
+    ch->client = client;
+    ch->refs = 1;   /* ChannelLoop's own reference */
+    InitializeCriticalSection(&ch->sendLock);
 
     for (;;) {
         DWORD ioctlCode, inputSize;
@@ -1734,37 +1868,42 @@ static void ChannelLoop(SOCKET client, HANDLE hDevice, const char *tag)
             free(inputBuf);
             break;
         }
-        req->client        = client;
+        req->ch            = ch;
         req->hDevice       = hDevice;
         req->tag           = tag;
-        req->pSendLock     = &sendLock;
-        req->pActiveWorkers = &activeWorkers;
-        req->pShutdown     = &shutdown;
         req->ioctlCode     = ioctlCode;
         req->inputSize     = inputSize;
         req->inputBuf      = inputBuf;
 
-        InterlockedIncrement(&activeWorkers);
+        InterlockedIncrement(&ch->refs);
         if (!QueueUserWorkItem(RequestWorker, req, WT_EXECUTEDEFAULT)) {
             printf("[%s] QueueUserWorkItem failed: %lu\n", tag, GetLastError());
-            InterlockedDecrement(&activeWorkers);
+            InterlockedDecrement(&ch->refs);
             free(inputBuf);
             free(req);
             break;
         }
     }
 
-    /* Signal workers to skip SendAll (socket is about to close) */
-    InterlockedExchange(&shutdown, 1);
+    /* Signal workers to skip SendAll (socket is about to close).  Taken under the
+       send lock so no worker is mid-frame and none will start one afterwards. */
+    EnterCriticalSection(&ch->sendLock);
+    ch->shutdown = 1;
+    LeaveCriticalSection(&ch->sendLock);
+
+    /* Unblock workers still waiting in DeviceIoControl on this channel's handle */
+    if (hDevice != INVALID_HANDLE_VALUE)
+        CancelIoEx(hDevice, NULL);
 
     /* Wait for all thread pool workers to finish (up to 5s) */
-    for (int i = 0; i < 50 && activeWorkers > 0; i++)
+    for (int i = 0; i < 50 && ch->refs > 1; i++)
         Sleep(100);
 
-    if (activeWorkers > 0)
-        printf("[%s] Warning: %ld worker(s) still active after 5s\n", tag, activeWorkers);
+    if (ch->refs > 1)
+        printf("[%s] Warning: %ld worker(s) still active after 5s\n", tag, ch->refs - 1);
 
-    DeleteCriticalSection(&sendLock);
+    /* Late workers keep their own references; the context is freed by the last one */
+    ChannelRelease(ch);
 }
 
 /*
@@ -1854,6 +1993,19 @@ static SOCKET AcceptOne(SOCKET listenSock, const char *label)
     {
         BOOL opt = TRUE;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&opt, sizeof(opt));
+    }
+
+    /* TCP keepalive: if the host vanishes without FIN/RST (VM network reset,
+       host sleep, cable), the blocking recv() would wait forever and the relay
+       would never accept the UI's reconnect (one session at a time).  Probe
+       after 30 s idle, every 5 s — a dead peer is dropped in about a minute. */
+    {
+        struct tcp_keepalive ka;
+        DWORD kaRet = 0;
+        ka.onoff = 1;
+        ka.keepalivetime = 30000;
+        ka.keepaliveinterval = 5000;
+        WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), NULL, 0, &kaRet, NULL, NULL);
     }
 
     inet_ntop(AF_INET, &addr.sin_addr, ipStr, sizeof(ipStr));
@@ -1995,6 +2147,14 @@ int main(int argc, char *argv[])
 
         printf("[-] CMD channel disconnected\n");
         closesocket(cmdSock);
+
+        /* Wake the DBG thread if it is blocked in recv(): CancelSynchronousIo does
+           not cancel Winsock waits (sockets are overlapped handles), so without this
+           a still-open DBG connection keeps the thread alive past the 10 s wait and
+           it gets leaked while g_hDeviceDbg is closed/reopened under it.  The DBG
+           thread still owns and closes dbgSock; if it already did, this is a no-op
+           (no other socket can be created in between — accept is on this thread). */
+        shutdown(dbgSock, SD_BOTH);
 
         /* Cancel any blocking IOCTL (e.g. WAIT_DEBUG_EVENT) on the DBG channel.
            CancelIoEx cancels all pending I/O on the device handle (covers thread pool workers).

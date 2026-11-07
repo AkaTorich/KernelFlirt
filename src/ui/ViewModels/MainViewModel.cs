@@ -27,6 +27,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private Breakpoint? _hitSwBp;
     // True if paused via thread suspend (not debug event)
     private bool _isPausedViaSuspend;
+    // WoW64 Run: EB FE spin traps currently written over SW BPs (addr → saved 0xCC+next byte)
+    private Dictionary<ulong, byte[]>? _wow64SpinTraps;
+    private uint _wow64SpinTrapsPid;
+    // TID currently blocked in KfReportAndBlock on the last debug event (0 = none).
+    // Lets SwitchThread return to the break state when the user switches back to it.
+    private uint _eventThreadId;
     // Relay patches the first 1-2 bytes of the target's entry point before
     // returning from CreateRemoteProcess: 0xCC for 64-bit (our debug hook
     // catches INT3), or EB FE spin loop for 32-bit/WoW64 (INT3 bypasses
@@ -78,11 +84,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             EditNoteAtAddress(address);
             return;
         }
-        string note = PromptInput("Add Note", $"Note for {address:X16}:");
+        string? note = PromptInput("Add Note", $"Note for {address:X16}:");
         if (string.IsNullOrWhiteSpace(note)) return;
+        // SetAddressAnnotation itself raises OnNoteAdded — do not raise it a second time
         SetAddressAnnotation(address, note);
         RefreshDisasmAnnotations();
-        OnNoteAdded?.Invoke(address, note);
         Log($"Note added at {address:X16}: {note}");
     }
 
@@ -97,18 +103,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
             RemoveNoteAtAddress(address);
             return;
         }
-        SetAddressAnnotation(address, note);
+        SetAddressAnnotation(address, note);   // raises OnNoteEdited
         RefreshDisasmAnnotations();
-        OnNoteEdited?.Invoke(address, note);
         Log($"Note edited at {address:X16}: {note}");
     }
 
     public void RemoveNoteAtAddress(ulong address)
     {
         if (!_addressAnnotations.ContainsKey(address)) return;
-        SetAddressAnnotation(address, null);
+        SetAddressAnnotation(address, null);   // raises OnNoteRemoved
         RefreshDisasmAnnotations();
-        OnNoteRemoved?.Invoke(address);
         Log($"Note removed at {address:X16}");
     }
 
@@ -198,8 +202,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public MainViewModel()
     {
         _symbols = new SymbolService(_driver);
-        _symbols.LogMessage += msg => Application.Current.Dispatcher.Invoke(() => Log(msg));
-        _pluginManager = new PluginManager(msg => Application.Current.Dispatcher.Invoke(() => Log(msg)));
+        _symbols.LogMessage += LogFromAnyThread;
+        _pluginManager = new PluginManager(LogFromAnyThread);
 
         // После любого ReplaceAll / Clear на Threads восстанавливаем флаг IsFrozen
         // из локального учёта _frozenThreadIds — иначе после refresh-а вкладки
@@ -226,7 +230,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             () => TargetPid,
             () => SelectedThreadId,
             () => Is32Bit,
-            msg => Application.Current.Dispatcher.Invoke(() => Log(msg)),
+            LogFromAnyThread,
             () => Breakpoints,
             () => Modules,
             () => KernelModules,
@@ -302,7 +306,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!IsConnected || TargetPid == 0) return;
 
+        // Threads stopped via SuspendThread are not woken by ContinueDebugEvent —
+        // use the full Run path (resumes threads / WoW64 spin traps).
+        if (_isPausedViaSuspend)
+        {
+            await Run();
+            return;
+        }
+
         // Minimal state: just restart listener and continue, no UI property changes
+        _eventThreadId = 0;
         StartDebugListener();
 
         var mode = _hitSwBp != null ? DriverComm.CONTINUE_STEP_PAST : DriverComm.CONTINUE_RUN;
@@ -316,6 +329,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private async Task PluginSingleStep()
     {
         if (!IsConnected || TargetPid == 0) return;
+
+        // Suspended thread: ContinueDebugEvent(STEP_INTO) would not wake it and the
+        // WAIT below would hang forever — StepIn has the SingleStep/WoW64 paths.
+        if (_isPausedViaSuspend)
+        {
+            IsBreakState = true;
+            await StepIn();
+            return;
+        }
 
         IsBreakState = false;
         IsRunning = true;
@@ -539,7 +561,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task ConnectKernelAsync()
     {
-        string input = PromptInput("Connect",
+        string? input = PromptInput("Connect",
             "Enter host:port for remote, or leave blank for local driver:",
             _lastConnectAddress);
         if (input == null) return; // cancelled
@@ -579,6 +601,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     Log($"Connected, driver version 0x{version:X8}");
                     _lastConnectAddress = input.Trim();
                     SaveSettings();
+                    StartConnectionWatch();
                     _pluginManager.NotifyConnected();
                     await PostConnectRefreshAsync();
                 }
@@ -601,9 +624,59 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    /* ---- Connection loss watch -------------------------------------------
+     * DriverComm drops both relay channels itself on a timeout / broken stream
+     * (its IsConnected becomes false), but our IsConnected property didn't
+     * follow: the window kept showing "Connected" while every request failed
+     * instantly. Poll the driver state and switch the UI to "disconnected". */
+    private System.Windows.Threading.DispatcherTimer? _connWatch;
+    private bool _handlingConnLoss;
+
+    private void StartConnectionWatch()
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null) return;
+        _connWatch ??= new System.Windows.Threading.DispatcherTimer(
+            TimeSpan.FromSeconds(1), System.Windows.Threading.DispatcherPriority.Background,
+            async (_, _) => await CheckConnectionAsync(), dispatcher);
+        _connWatch.Start();
+    }
+
+    private async Task CheckConnectionAsync()
+    {
+        if (_handlingConnLoss || !IsConnected || _driver.IsConnected) return;
+        _handlingConnLoss = true;
+        _connWatch?.Stop();
+        try
+        {
+            Log("Connection to driver/relay lost");
+            // Local cleanup only — driver calls fail fast now (DriverComm checks IsConnected)
+            if (TargetPid != 0 || IsDebugHookActive)
+                await DetachProcess();
+            _loadedDriverServiceName = null;
+            _driver.Disconnect();
+            _symbols.Reset();
+            IsConnected = false;
+            _pluginManager.NotifyDisconnected();
+            KernelModules.Clear();
+            StatusText = "Connection lost";
+        }
+        catch (Exception ex)
+        {
+            IsConnected = false;
+            StatusText = "Connection lost";
+            Log($"Connection loss cleanup error: {ex.Message}");
+        }
+        finally
+        {
+            _handlingConnLoss = false;
+        }
+    }
+
     [RelayCommand]
     private async Task DisconnectKernel()
     {
+        _connWatch?.Stop();
         // Detach first — unblocks threads, removes BPs/hook, cancels pending IRP
         if (TargetPid != 0 || IsDebugHookActive)
             await DetachProcess();
@@ -930,6 +1003,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         Log($"Hit entry point at {evt.Address:X16} (PID={evt.ProcessId} TID={evt.ThreadId})");
         SelectedThreadId = evt.ThreadId;
+        // INT3 path: the thread is blocked in KfReportAndBlock, not suspended
+        _isPausedViaSuspend = false;
+        _eventThreadId = evt.ThreadId;
 
         // 8. Now the process is stopped at entry point with loader done.
         //    Enumerate modules, read registers, etc. — same as DoAttachAsync but
@@ -1353,6 +1429,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _hitSwBp = null;
         IsBreakState = true;
         IsRunning = false;
+        _eventThreadId = SelectedThreadId;
         StatusText = $"DriverEntry - {serviceName} PID {TargetPid} TID {SelectedThreadId}";
         Log($"Stopped at DriverEntry of {sysPath}");
     }
@@ -1386,7 +1463,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        string serviceName = PromptInput("Debug Service",
+        string? serviceName = PromptInput("Debug Service",
             "Enter service name (e.g. Spooler, wuauserv, BITS):");
         if (string.IsNullOrWhiteSpace(serviceName)) return;
         serviceName = serviceName.Trim();
@@ -1638,13 +1715,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var regs = _driver.ReadRegisters(svcPid, SelectedThreadId, Is32Bit);
         await AnnotateRegistersAsync(regs);
         Registers.ReplaceAll(regs);
-        var rcxReg = regs.FirstOrDefault(r => r.Name == (Is32Bit ? "ECX" : "RCX"));
+        ulong svcTable = await ReadFirstArgAtEntryAsync(svcPid, regs);
 
-        if (rcxReg != null && rcxReg.Value != 0)
+        if (svcTable != 0)
         {
             int ptrSize = Is32Bit ? 4 : 8;
-            var procData = _driver.ReadMemory(svcPid, rcxReg.Value + (ulong)ptrSize, (uint)ptrSize);
-            ulong smAddr = procData != null ? (Is32Bit ? BitConverter.ToUInt32(procData, 0) : BitConverter.ToUInt64(procData, 0)) : 0;
+            var procData = _driver.ReadMemory(svcPid, svcTable + (ulong)ptrSize, (uint)ptrSize);
+            ulong smAddr = procData != null && procData.Length >= ptrSize
+                ? (Is32Bit ? BitConverter.ToUInt32(procData, 0) : BitConverter.ToUInt64(procData, 0)) : 0;
             if (smAddr != 0)
             {
                 var symName = _symbols.ResolveAddress(svcPid, smAddr, Modules.ToList()) ?? $"{smAddr:X16}";
@@ -1891,10 +1969,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (csData != null && rspReg != null)
         {
             int frameIdx = 1;
-            for (int i = 0; i < csData.Length && frameIdx < 50; i += 8)
+            int csPtr = PointerSize;   // WoW64: 4-byte stack slots
+            for (int i = 0; i < csData.Length && frameIdx < 50; i += csPtr)
             {
-                if (i + 8 > csData.Length) break;
-                ulong val = BitConverter.ToUInt64(csData, i);
+                if (i + csPtr > csData.Length) break;
+                ulong val = csPtr == 4 ? BitConverter.ToUInt32(csData, i) : BitConverter.ToUInt64(csData, i);
                 if (val == 0) continue;
                 var mod = Modules.FirstOrDefault(m =>
                     val >= m.BaseAddress && val < m.BaseAddress + m.Size);
@@ -2096,10 +2175,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         // Read RCX → SERVICE_TABLE_ENTRY[0].lpServiceProc
         var regs = _driver.ReadRegisters(pid, SelectedThreadId, Is32Bit);
-        var rcxReg = regs.FirstOrDefault(r => r.Name == (Is32Bit ? "ECX" : "RCX"));
-        if (rcxReg == null || rcxReg.Value == 0)
+        ulong svcTable = await ReadFirstArgAtEntryAsync(pid, regs);
+        if (svcTable == 0)
         {
-            Log("Auto-break: couldn't read RCX");
+            Log("Auto-break: couldn't read SERVICE_TABLE_ENTRY pointer (first argument)");
             await Task.Run(() => _driver.ContinueDebugEvent());
             IsRunning = false;
             IsBreakState = true;
@@ -2107,8 +2186,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
 
         int ptrSize = Is32Bit ? 4 : 8;
-        var procData = _driver.ReadMemory(pid, rcxReg.Value + (ulong)ptrSize, (uint)ptrSize);
-        if (procData == null)
+        var procData = _driver.ReadMemory(pid, svcTable + (ulong)ptrSize, (uint)ptrSize);
+        if (procData == null || procData.Length < ptrSize)
         {
             Log("Auto-break: couldn't read SERVICE_TABLE_ENTRY");
             await Task.Run(() => _driver.ContinueDebugEvent());
@@ -2251,10 +2330,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         // Read RCX → SERVICE_TABLE_ENTRY[0].lpServiceProc
         var regs = _driver.ReadRegisters(pid, SelectedThreadId, Is32Bit);
-        var rcxReg = regs.FirstOrDefault(r => r.Name == (Is32Bit ? "ECX" : "RCX"));
-        if (rcxReg == null || rcxReg.Value == 0)
+        ulong svcTable = await ReadFirstArgAtEntryAsync(pid, regs);
+        if (svcTable == 0)
         {
-            Log("[Service] RCX is null");
+            Log("[Service] SERVICE_TABLE_ENTRY pointer (first argument) is null");
             await Task.Run(() => _driver.ContinueDebugEvent());
             IsRunning = false;
             IsBreakState = true;
@@ -2262,8 +2341,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
 
         int ptrSize = Is32Bit ? 4 : 8;
-        var procData = _driver.ReadMemory(pid, rcxReg.Value + (ulong)ptrSize, (uint)ptrSize);
-        if (procData == null)
+        var procData = _driver.ReadMemory(pid, svcTable + (ulong)ptrSize, (uint)ptrSize);
+        if (procData == null || procData.Length < ptrSize)
         {
             Log("[Service] Can't read SERVICE_TABLE_ENTRY");
             await Task.Run(() => _driver.ContinueDebugEvent());
@@ -2323,6 +2402,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
         StatusText = $"ServiceMain - PID {pid}";
         RefreshRegisters();
         return true;
+    }
+
+    /// <summary>
+    /// First argument of a function stopped at its entry breakpoint:
+    /// x64 → RCX; x86 stdcall (WoW64) → [ESP+4] (ECX is not an argument there).
+    /// </summary>
+    private async Task<ulong> ReadFirstArgAtEntryAsync(uint pid, List<Register> regs)
+    {
+        if (!Is32Bit)
+            return regs.FirstOrDefault(r => r.Name == "RCX")?.Value ?? 0;
+        ulong esp = regs.FirstOrDefault(r => r.Name == "ESP")?.Value ?? 0;
+        if (esp == 0) return 0;
+        var data = await Task.Run(() => _driver.ReadMemory(pid, esp + 4, 4));
+        return data != null && data.Length >= 4 ? BitConverter.ToUInt32(data, 0) : 0;
     }
 
     /// <summary>
@@ -2463,6 +2556,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task DetachProcess()
     {
+        // WoW64 Run in progress: EB FE spin traps are still written over the BPs.
+        // Put the saved bytes (0xCC + next) back BEFORE the BPs are removed, so the
+        // driver restores a clean original byte; otherwise the target is left with
+        // "orig FE" (corrupted code) or spins forever at a former BP after detach.
+        var spinTraps = _wow64SpinTraps;
+        _wow64SpinTraps = null;
+        if (spinTraps != null && IsConnected)
+        {
+            var trapPid = _wow64SpinTrapsPid;
+            await Task.Run(() =>
+            {
+                foreach (var kv in spinTraps)
+                    _driver.WriteMemory(trapPid, kv.Key, kv.Value);
+            });
+            Log($"Restored {spinTraps.Count} WoW64 spin trap(s)");
+        }
+
         if (TargetPid != 0 && IsConnected)
         {
             // Remove temp breakpoint first
@@ -2519,6 +2629,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         _hitSwBp = null;
         _tempBpHandle = null;
+        _eventThreadId = 0;
         _allFunctions = [];
         _allImports = [];
         _allExports = [];
@@ -2803,21 +2914,43 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         // Native 64-bit path
         var instr64 = GetInstructionAtRip();
+        uint? tmpHandle = null;
         if (instr64 != null && IsCallInstruction(instr64.Mnemonic))
         {
             ulong nextAddr = instr64.Address + (ulong)instr64.Size;
-            var tmpHandle = await Task.Run(() => _driver.SetBreakpoint(TargetPid, 0, nextAddr, BreakpointType.Software));
+            tmpHandle = await Task.Run(() => _driver.SetBreakpoint(TargetPid, 0, nextAddr, BreakpointType.Software));
             if (tmpHandle.HasValue)
                 _tempBpHandle = tmpHandle.Value;
-            StartDebugListener();
-            await Task.Run(() => _driver.ContinueDebugEvent(
-                _hitSwBp != null ? DriverComm.CONTINUE_STEP_PAST : DriverComm.CONTINUE_RUN));
+            else
+                Log("Step over: failed to set temp BP after CALL — stepping into instead");
         }
-        else
+
+        // Поток остановлен через SuspendThread (entry-point через EB FE, Pause,
+        // замороженный поток): ContinueDebugEvent его не разбудит — так же, как
+        // в StepIn/StepOut/RunToCursor, запускаем его планировщиком.
+        if (_isPausedViaSuspend)
         {
-            StartDebugListener();
-            await Task.Run(() => _driver.ContinueDebugEvent(DriverComm.CONTINUE_STEP_INTO));
+            if (tmpHandle.HasValue)
+            {
+                StartDebugListener();
+                await Task.Run(() => _driver.ResumeThread(SelectedThreadId));
+                _isPausedViaSuspend = false;
+                _hitSwBp = null;
+                return;
+            }
+            // Not a CALL (or temp BP failed): single step via SingleStep IOCTL path
+            IsBreakState = true;
+            IsRunning = false;
+            await StepIn();
+            return;
         }
+
+        StartDebugListener();
+        // Without the temp BP a plain RUN would let the process run away — step into instead
+        uint mode = tmpHandle.HasValue
+            ? (_hitSwBp != null ? DriverComm.CONTINUE_STEP_PAST : DriverComm.CONTINUE_RUN)
+            : DriverComm.CONTINUE_STEP_INTO;
+        await Task.Run(() => _driver.ContinueDebugEvent(mode));
         _hitSwBp = null;
     }
 
@@ -2836,9 +2969,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (rsp == null) return;
 
         int ptrSize = Is32Bit ? 4 : 8;
-        var retData = await Task.Run(() => _driver.ReadMemory(TargetPid, rsp.Value, (uint)ptrSize));
-        if (retData == null || retData.Length < ptrSize) return;
-        ulong retAddr = Is32Bit ? BitConverter.ToUInt32(retData, 0) : BitConverter.ToUInt64(retData, 0);
+        // [RSP] is the return address only at the very first instruction of a
+        // function; anywhere after the prologue it's a local/saved register, and
+        // a temp BP there never fires (process runs away). Scan up the stack for
+        // the first value that points just after a CALL inside a known module.
+        ulong retAddr = await FindReturnAddressOnStackAsync(TargetPid, rsp.Value, ptrSize);
+        if (retAddr == 0) return;
+        Log($"Step out: return address {FormatAddr(retAddr)}");
 
         IsBreakState = false;
         IsRunning = true;
@@ -2880,6 +3017,33 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _hitSwBp = null;
     }
 
+    /// <summary>
+    /// Finds the current frame's return address: the first stack slot (from SP
+    /// upwards) holding an address inside a loaded module that is preceded by a
+    /// CALL instruction. Falls back to [SP] if nothing matches. 0 = read failed.
+    /// </summary>
+    private async Task<ulong> FindReturnAddressOnStackAsync(uint pid, ulong sp, int ptrSize)
+    {
+        var read = await Task.Run(() => _driver.ReadMemory(pid, sp, 2048));
+        if (read == null || read.Length < ptrSize) return 0;
+        byte[] data = read;
+
+        ulong ReadSlot(int off) => ptrSize == 4 ? BitConverter.ToUInt32(data, off) : BitConverter.ToUInt64(data, off);
+
+        var mods = Modules.ToList();
+        var kmods = KernelModules.ToList();
+        for (int i = 0; i + ptrSize <= data.Length; i += ptrSize)
+        {
+            ulong v = ReadSlot(i);
+            if (v == 0) continue;
+            bool inModule = mods.Any(m => v >= m.BaseAddress && v < m.BaseAddress + m.Size)
+                         || kmods.Any(m => v >= m.BaseAddress && v < m.BaseAddress + m.Size);
+            if (inModule && await IsReturnAddressAsync(pid, v))
+                return v;
+        }
+        return ReadSlot(0);
+    }
+
     /* ================================================================== */
     /*  Debugging: Skip Instruction (Ctrl+F8) — move RIP past current     */
     /* ================================================================== */
@@ -2919,6 +3083,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private async Task RunToCursor()
     {
         if (!IsConnected || TargetPid == 0 || SelectedThreadId == 0) return;
+        // Like the other step commands — only from a break. While running a second
+        // temp BP would overwrite _tempBpHandle (the first one leaks in the target).
+        if (!IsBreakState) return;
         if (SelectedDisasmAddress == 0) return;
 
         var pid = TargetPid;
@@ -3011,8 +3178,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             IsRunning = true;
             StatusText = $"Running to {addr:X16}...";
             StartDebugListener();
-            await Task.Run(() => _driver.ContinueDebugEvent(
-                _hitSwBp != null ? DriverComm.CONTINUE_STEP_PAST : DriverComm.CONTINUE_RUN));
+            // suspend-path: Continue не разбудит SUSPENDED поток (как в RunToCursor)
+            if (_isPausedViaSuspend && !Is32Bit)
+            {
+                await Task.Run(() => _driver.ResumeThread(tid));
+                _isPausedViaSuspend = false;
+            }
+            else
+            {
+                await Task.Run(() => _driver.ContinueDebugEvent(
+                    _hitSwBp != null ? DriverComm.CONTINUE_STEP_PAST : DriverComm.CONTINUE_RUN));
+            }
             _hitSwBp = null;
         }
     }
@@ -3053,6 +3229,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            // The thread sits on one of our BPs (just hit it / stepped onto it): a spin
+            // trap written at the current EIP "hits" immediately, so Run could never
+            // leave the breakpoint — step one instruction off it first.
+            ulong eipNow = Registers.FirstOrDefault(r => r.Name == "EIP")?.Value ?? 0;
+            if (eipNow != 0 && swBps.Any(b => b.Address == eipNow))
+            {
+                await StepIn();
+                eipNow = Registers.FirstOrDefault(r => r.Name == "EIP")?.Value ?? 0;
+                if (!IsBreakState || !_isPausedViaSuspend || swBps.Any(b => b.Address == eipNow))
+                {
+                    Log("WoW64 Run: could not step off the breakpoint at current EIP");
+                    return;
+                }
+            }
+
             // Convert 0xCC breakpoints to EB FE spin traps
             var spinLoop = new byte[] { 0xEB, 0xFE };
             var savedBytes = new Dictionary<ulong, byte[]>();
@@ -3069,6 +3260,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
 
             Log($"WoW64 Run: {savedBytes.Count} BPs converted to EB FE spin traps");
+            // Remember the traps so Detach can put the bytes back if it comes first
+            _wow64SpinTraps = savedBytes;
+            _wow64SpinTrapsPid = pid;
 
             // Resume all threads
             var threadList = Threads.ToList();
@@ -3105,19 +3299,29 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 // Back on UI thread
                 await Application.Current.Dispatcher.InvokeAsync(async () =>
                 {
-                    if (!IsConnected || TargetPid == 0) return;
+                    // Detach already took the traps over (and restored the bytes)
+                    if (!ReferenceEquals(_wow64SpinTraps, savedBytes)) return;
+                    _wow64SpinTraps = null;
+                    if (!IsConnected) return;
 
-                    // Suspend all threads
-                    var ths = Threads.ToList();
-                    await Task.Run(() =>
+                    // Suspend all threads — unless Pause already did it (IsRunning
+                    // cleared): a second SuspendThread raises SuspendCount to 2 and the
+                    // next Run's single ResumeThread would leave the threads frozen.
+                    if (IsRunning)
                     {
-                        foreach (var t in ths)
-                            _driver.SuspendThread(t.ThreadId);
-                    });
+                        var ths = Threads.ToList();
+                        await Task.Run(() =>
+                        {
+                            foreach (var t in ths)
+                                _driver.SuspendThread(t.ThreadId);
+                        });
+                    }
 
                     // Restore saved bytes at all BP addresses (puts back 0xCC + next byte)
                     foreach (var kv in savedBytes)
                         await Task.Run(() => _driver.WriteMemory(pid, kv.Key, kv.Value));
+
+                    if (TargetPid == 0) return; // detached while restoring
 
                     if (hitAddr != 0)
                     {
@@ -3431,12 +3635,24 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ulong addr = SelectedDisasmAddress != 0 ? SelectedDisasmAddress : DisasmAddress;
         if (addr == 0) return;
 
-        string condition = PromptInput("Conditional Breakpoint",
+        string? condition = PromptInput("Conditional Breakpoint",
             "Enter condition (e.g. RAX==0, RCX!=0, RDX>100):");
         if (string.IsNullOrWhiteSpace(condition)) return;
 
         var pid = TargetPid;
         var tid = SelectedThreadId;
+
+        // A SW BP already sits here: just attach the condition. A second driver BP
+        // at the same address would save 0xCC as its "original" byte (shown as int3
+        // in the disasm and written back on removal → stray INT3 in the target).
+        var existing = Breakpoints.FirstOrDefault(b => b.Address == addr && b.Type == BreakpointType.Software);
+        if (existing != null)
+        {
+            existing.Condition = condition;
+            Breakpoints[Breakpoints.IndexOf(existing)] = existing; // POCO — make the grid re-read it
+            Log($"Condition [{condition}] attached to existing breakpoint at {addr:X16}");
+            return;
+        }
 
         byte origByte = 0;
         var orig = await Task.Run(() => _driver.ReadMemory(pid, addr, 1));
@@ -3452,11 +3668,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 Type = BreakpointType.Software,
                 OriginalByte = origByte,
                 Condition = condition,
-                ModuleName = _symbols.ResolveAddress(pid, addr, Modules.ToList())
+                ModuleName = _symbols.ResolveAddress(pid, addr, Modules.ToList()),
+                Is32Bit = Is32Bit
             });
             Log($"Set conditional breakpoint at {addr:X16} [{condition}]");
+            SyncBreakpointMarkers();
             RefreshDisassembly();
         }
+        else
+            Log($"Failed to set conditional breakpoint at {addr:X16}");
     }
 
     [RelayCommand]
@@ -3466,12 +3686,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ulong addr = SelectedDisasmAddress != 0 ? SelectedDisasmAddress : DisasmAddress;
         if (addr == 0) return;
 
-        string expr = PromptInput("Log Breakpoint",
+        string? expr = PromptInput("Log Breakpoint",
             "Enter log expression (e.g. RAX, \"called func\", RCX+RDX):");
         if (string.IsNullOrWhiteSpace(expr)) return;
 
         var pid = TargetPid;
         var tid = SelectedThreadId;
+
+        // Reuse an existing SW BP at this address (see SetConditionalBreakpoint)
+        var existing = Breakpoints.FirstOrDefault(b => b.Address == addr && b.Type == BreakpointType.Software);
+        if (existing != null)
+        {
+            existing.LogExpression = expr;
+            existing.Condition = "false";  // never break, just log
+            Breakpoints[Breakpoints.IndexOf(existing)] = existing;
+            Log($"Log expression [{expr}] attached to existing breakpoint at {addr:X16}");
+            return;
+        }
 
         byte origByte = 0;
         var origData = await Task.Run(() => _driver.ReadMemory(pid, addr, 1));
@@ -3488,11 +3719,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 Type = BreakpointType.Software,
                 LogExpression = expr,
                 Condition = "false",  // never break, just log
-                ModuleName = _symbols.ResolveAddress(pid, addr, Modules.ToList())
+                ModuleName = _symbols.ResolveAddress(pid, addr, Modules.ToList()),
+                Is32Bit = Is32Bit
             });
             Log($"Set log breakpoint at {addr:X16} [log: {expr}]");
+            SyncBreakpointMarkers();
             RefreshDisassembly();
         }
+        else
+            Log($"Failed to set log breakpoint at {addr:X16}");
     }
 
     [RelayCommand]
@@ -3506,6 +3741,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         });
         Breakpoints.Clear();
         Log("Removed all breakpoints");
+        SyncBreakpointMarkers();
         RefreshDisassembly();
     }
 
@@ -3564,10 +3800,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private string EvaluateLogExpression(string expr)
     {
-        var sb = new StringBuilder(expr);
-        foreach (var reg in Registers)
-            sb.Replace(reg.Name, $"0x{reg.Value:X}");
-        return sb.ToString();
+        // Single pass over whole words: sequential StringBuilder.Replace re-scanned
+        // already substituted hex values, so flag names AF/CF/DF matched inside
+        // e.g. "0x7FFAF..." and corrupted them (and "R1x"/"R8" style overlaps).
+        var map = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        foreach (var reg in Registers) map[reg.Name] = reg.Value;
+        return System.Text.RegularExpressions.Regex.Replace(expr, @"\b[A-Za-z][A-Za-z0-9]*\b",
+            m => map.TryGetValue(m.Value, out var v) ? $"0x{v:X}" : m.Value);
     }
 
     /* ================================================================== */
@@ -4056,6 +4295,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!IsConnected || TargetPid == 0) return 0;
         try
         {
+            // WoW64 target: a pointer is 4 bytes — an 8-byte read of a dword that
+            // ends at a page boundary fails as a whole (and returns 0).
+            if (Is32Bit)
+            {
+                var d32 = _driver.ReadMemory(TargetPid, address, 4u);
+                return d32 != null && d32.Length >= 4 ? BitConverter.ToUInt32(d32, 0) : 0;
+            }
             var data = _driver.ReadMemory(TargetPid, address, 8u);
             if (data == null || data.Length < 8) return 0;
             return BitConverter.ToUInt64(data, 0);
@@ -4248,7 +4494,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (reg.IsFlag) { ToggleFlag(reg); return; }
 
         string currentHex = reg.Is32Bit ? $"{reg.Value:X8}" : $"{reg.Value:X16}";
-        string input = PromptInput("Modify Register", $"New value for {reg.Name} (hex):", currentHex);
+        string? input = PromptInput("Modify Register", $"New value for {reg.Name} (hex):", currentHex);
         if (string.IsNullOrWhiteSpace(input)) return;
 
         input = input.Trim();
@@ -4340,13 +4586,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!IsConnected || TargetPid == 0) return;
 
-        string pattern = PromptInput("Binary Search",
+        string? pattern = PromptInput("Binary Search",
             "Enter hex bytes (e.g. 48 89 5C 24 or 488B??):");
         if (string.IsNullOrWhiteSpace(pattern)) return;
 
         SearchResults.Clear();
         var patternBytes = ParseSearchPattern(pattern);
-        if (patternBytes.Count == 0) return;
+        if (patternBytes.Count == 0) { Log($"Binary search: invalid pattern [{pattern}]"); return; }
 
         var pid = TargetPid;
         var mods = Modules.ToList();
@@ -4394,7 +4640,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!IsConnected || TargetPid == 0) return;
 
-        string text = PromptInput("String Search", "Enter string to find:");
+        string? text = PromptInput("String Search", "Enter string to find:");
         if (string.IsNullOrWhiteSpace(text)) return;
 
         SearchResults.Clear();
@@ -4507,10 +4753,31 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var parts = pattern.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         foreach (var part in parts)
         {
-            if (part is "??" or "?")
+            if (part is "?")
+            {
                 result.Add(null);
-            else if (byte.TryParse(part, System.Globalization.NumberStyles.HexNumber, null, out var b))
-                result.Add(b);
+                continue;
+            }
+            if (part.Length == 1)
+            {
+                if (!byte.TryParse(part, System.Globalization.NumberStyles.HexNumber, null, out var single))
+                    return [];
+                result.Add(single);
+                continue;
+            }
+            // Compact form from the prompt example ("488B??") — split into byte pairs.
+            // Previously such a token failed byte.TryParse and was silently dropped.
+            if (part.Length % 2 != 0) return [];
+            for (int i = 0; i < part.Length; i += 2)
+            {
+                var pair = part.Substring(i, 2);
+                if (pair == "??")
+                    result.Add(null);
+                else if (byte.TryParse(pair, System.Globalization.NumberStyles.HexNumber, null, out var b))
+                    result.Add(b);
+                else
+                    return []; // invalid token — don't search for a silently shortened pattern
+            }
         }
         return result;
     }
@@ -4710,7 +4977,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ulong addr = SelectedDisasmAddress != 0 ? SelectedDisasmAddress : DisasmAddress;
         if (addr == 0) return;
 
-        string label = PromptInput("Add Bookmark", $"Label for {addr:X16}:");
+        string? label = PromptInput("Add Bookmark", $"Label for {addr:X16}:");
+        if (label == null) return; // cancelled
         if (string.IsNullOrWhiteSpace(label)) label = $"Bookmark_{Bookmarks.Count + 1}";
 
         if (Bookmarks.Any(b => b.Address == addr))
@@ -5006,8 +5274,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
         // поток — выходим из suspend-path (break-state сбрасываем, чтобы кнопки
         // отражали реальное состояние).
         bool frozen = _frozenThreadIds.Contains(tid);
+        // Вернулись на поток, который до сих пор висит в KfReportAndBlock на
+        // последнем debug-событии, — это снова break-state по событию (не suspend),
+        // иначе после «ушёл на другой поток и вернулся» Step навсегда недоступен.
+        bool blockedOnEvent = !frozen && tid == _eventThreadId && !IsRunning;
         _isPausedViaSuspend = frozen;
-        IsBreakState = frozen;
+        IsBreakState = frozen || blockedOnEvent;
 
         // Синхронно читаем регистры нового потока — иначе NavigateToRip / RefreshDisassembly
         // отработают до завершения async-void RefreshRegisters и Registers будут пустыми.
@@ -5152,6 +5424,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
                     OnDebugEvent(evt);
+                    // По SDK: OnDebugEvent — в потоке окна ПОСЛЕ обработки окном.
+                    // Раньше NotifyDebugEvent не вызывался нигде, и подписчики
+                    // OnDebugEvent у плагинов не получали ни одного события.
+                    _pluginManager.NotifyDebugEvent(pluginEvt);
                 });
                 return; // Stop listener, UI takes over
             }
@@ -5184,6 +5460,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         SelectedThreadId = evt.ThreadId;
         IsBreakState = true;
         IsRunning = false;
+        _eventThreadId = evt.ThreadId;
 
         // Clean up temp breakpoint if hit
         if (_tempBpHandle.HasValue)
@@ -5340,11 +5617,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     public event Action<ulong?>? DisasmCurrentLineChanged;
 
+    /// <summary>
+    /// PID to read memory at <paramref name="addr"/> with: kernel-space addresses
+    /// are read through the System process (PID 4) — the driver rejects them for a
+    /// user PID. Lets the UI browse kernel modules without overwriting TargetPid
+    /// (which would retarget stepping/breakpoints of the debugged process).
+    /// </summary>
+    private uint ReadPidFor(ulong addr) => addr >= 0xFFFF_8000_0000_0000UL ? 4u : TargetPid;
+
     public async void RefreshDisassembly()
     {
         if (!IsConnected || TargetPid == 0) return;
         var addr = DisasmAddress;
-        var pid = TargetPid;
+        var pid = ReadPidFor(addr);
 
         // Fast path: если новый RIP попадает в уже отрисованное окно — не читаем
         // память, не дизассемблируем, не лезем за символами. Когда меняется только
@@ -5432,7 +5717,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         var lastInstr = Instructions[Instructions.Count - 1];
         ulong nextAddr = lastInstr.Address + (ulong)lastInstr.Size;
-        var pid = TargetPid;
+        var pid = ReadPidFor(nextAddr);
 
         var data = await Task.Run(() => _driver.ReadMemory(pid, nextAddr, 1024));
         if (data == null || data.Length == 0) { _disasmLoadingMore = false; return; }
@@ -5473,7 +5758,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ulong readAddr = firstAddr > readSize ? firstAddr - readSize : 0;
         if (readAddr == 0) { _disasmLoadingMore = false; return; }
 
-        var pid = TargetPid;
+        var pid = ReadPidFor(readAddr);
         var data = await Task.Run(() => _driver.ReadMemory(pid, readAddr, (uint)readSize));
         if (data == null || data.Length == 0) { _disasmLoadingMore = false; return; }
 
@@ -5645,6 +5930,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
             .ToList();
         Log($"Found {_allFunctions.Count} functions in {moduleName}");
         ApplyFunctionFilter();
+    }
+
+    // Any resume releases the thread that was blocked on the debug event
+    partial void OnIsRunningChanged(bool value)
+    {
+        if (value) _eventThreadId = 0;
     }
 
     partial void OnIsBreakStateChanged(bool value)
@@ -6268,12 +6559,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!IsConnected || TargetPid == 0) return;
 
-        string pattern = PromptInput("Binary Search in Section",
+        string? pattern = PromptInput("Binary Search in Section",
             $"Search in {sec.ModuleName}:{sec.Name}\nEnter hex bytes (e.g. 48 89 5C 24 or 488B??):");
         if (string.IsNullOrWhiteSpace(pattern)) return;
 
         var patternBytes = ParseSearchPattern(pattern);
-        if (patternBytes.Count == 0) return;
+        if (patternBytes.Count == 0) { Log($"Binary search: invalid pattern [{pattern}]"); return; }
 
         uint size = sec.VirtualSize > 0 ? sec.VirtualSize : sec.RawDataSize;
         if (size == 0) { Log("Section size is 0"); return; }
@@ -6321,7 +6612,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!IsConnected || TargetPid == 0) return;
 
-        string text = PromptInput("String Search in Section",
+        string? text = PromptInput("String Search in Section",
             $"Search in {sec.ModuleName}:{sec.Name}\nEnter string to find:");
         if (string.IsNullOrWhiteSpace(text)) return;
 
@@ -6990,24 +7281,35 @@ public partial class MainViewModel : ObservableObject, IDisposable
         // (prefix with "return to") and try to attach inline string previews.
         // Runs off the UI thread; updates are posted back per-entry so stepping
         // isn't delayed by these extra round-trips.
+        // StackEntry is a plain POCO (no INotifyPropertyChanged): changing
+        // Annotation alone is never shown — collect the upgrades and re-render the
+        // list once, and only if it still holds this snapshot (not a newer refresh).
         _ = Task.Run(async () =>
         {
+            var retIdx = new List<int>();
             foreach (var (idx, val) in addrsForDetail)
             {
                 try
                 {
-                    var isRet = await IsReturnAddressAsync(pid, val);
-                    if (!isRet) continue;
-                    var cur = items[idx].Annotation;
-                    if (cur == null || cur.StartsWith("return to ")) continue;
-                    _ = Application.Current.Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        if (idx < StackEntries.Count && StackEntries[idx].Address == items[idx].Address)
-                            StackEntries[idx].Annotation = "return to " + cur;
-                    }));
+                    if (await IsReturnAddressAsync(pid, val)) retIdx.Add(idx);
                 }
                 catch { /* ignore single-entry failures */ }
             }
+            if (retIdx.Count == 0) return;
+            _ = Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                bool changed = false;
+                foreach (var idx in retIdx)
+                {
+                    if (idx >= StackEntries.Count || !ReferenceEquals(StackEntries[idx], items[idx]))
+                        return; // stack view was refreshed meanwhile — stale result
+                    var cur = items[idx].Annotation;
+                    if (cur == null || cur.StartsWith("return to ")) continue;
+                    items[idx].Annotation = "return to " + cur;
+                    changed = true;
+                }
+                if (changed) StackEntries.NotifyReset();
+            }));
         });
     }
 
@@ -7209,6 +7511,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var pid = TargetPid;
         var rspVal = rsp.Value;
         var mods = Modules.ToList();
+        // WoW64: EXCEPTION_REGISTRATION_RECORD is two 4-byte pointers, chain end = 0xFFFFFFFF
+        int ps = PointerSize;
+        ulong chainEnd = ps == 4 ? 0xFFFFFFFFUL : ulong.MaxValue;
 
         var entries = await Task.Run(() =>
         {
@@ -7217,10 +7522,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (data == null) return result;
 
             int idx = 0;
-            for (int i = 0; i < data.Length - 16 && idx < 20; i += 8)
+            for (int i = 0; i + 2 * ps <= data.Length && idx < 20; i += ps)
             {
-                ulong next = BitConverter.ToUInt64(data, i);
-                ulong handler = BitConverter.ToUInt64(data, i + 8);
+                ulong next = ps == 4 ? BitConverter.ToUInt32(data, i) : BitConverter.ToUInt64(data, i);
+                ulong handler = ps == 4 ? BitConverter.ToUInt32(data, i + ps) : BitConverter.ToUInt64(data, i + ps);
 
                 if (handler == 0) continue;
                 var handlerMod = mods.FirstOrDefault(m =>
@@ -7228,7 +7533,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 if (handlerMod == null) continue;
 
                 bool nextOnStack = (next >= rspVal && next < rspVal + 0x10000) ||
-                                   next == ulong.MaxValue;
+                                   next == chainEnd;
                 if (!nextOnStack) continue;
 
                 result.Add(new SehEntry
@@ -7239,7 +7544,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     ModuleName = $"{handlerMod.Name}+0x{handler - handlerMod.BaseAddress:X}"
                 });
 
-                if (next == ulong.MaxValue) break;
+                if (next == chainEnd) break;
             }
             return result;
         });
@@ -7250,8 +7555,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public async void RefreshHexDump()
     {
         if (!IsConnected || TargetPid == 0) return;
-        var pid = TargetPid;
         var addr = HexAddress;
+        var pid = ReadPidFor(addr);
         var data = await Task.Run(() => _driver.ReadMemory(pid, addr, 4096));
         if (data != null) HexData = data;
     }
@@ -7357,11 +7662,31 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
         }
 
+        // The thread may sit on one of our SW BPs (after a BP hit, or a step that
+        // landed on a BP): memory there holds 0xCC, and an INT3 on WoW64 bypasses the
+        // hook → the target dies with an unhandled breakpoint. Put the original byte
+        // back for this one instruction and re-arm 0xCC after the step.
+        var targetSet = new HashSet<ulong>(targetAddrs);
+        ulong unpatchedBpAddr = 0;
+        {
+            var curRegs = await Task.Run(() => _driver.ReadRegisters(pid, tid, true));
+            ulong curEip = curRegs.FirstOrDefault(r => r.Name == "EIP")?.Value ?? 0;
+            var bpHere = curEip != 0 && !targetSet.Contains(curEip)
+                ? Breakpoints.FirstOrDefault(b => b.Type == BreakpointType.Software && b.Address == curEip)
+                : null;
+            if (bpHere != null)
+            {
+                var curByte = await Task.Run(() => _driver.ReadMemory(pid, curEip, 1));
+                if (curByte != null && curByte.Length >= 1 && curByte[0] == 0xCC &&
+                    await Task.Run(() => _driver.WriteMemory(pid, curEip, new[] { bpHere.OriginalByte })))
+                    unpatchedBpAddr = curEip;
+            }
+        }
+
         // Resume thread
         await Task.Run(() => _driver.ResumeThread(tid));
 
         // Poll EIP until it hits one of our targets (timeout 5s)
-        var targetSet = new HashSet<ulong>(targetAddrs);
         bool hit = false;
         for (int i = 0; i < 100; i++)
         {
@@ -7381,6 +7706,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
         // Restore original bytes at all targets
         foreach (var kv in saved)
             await Task.Run(() => _driver.WriteMemory(pid, kv.Key, kv.Value));
+
+        // Re-arm the breakpoint we stepped off
+        if (unpatchedBpAddr != 0)
+            await Task.Run(() => _driver.WriteMemory(pid, unpatchedBpAddr, new byte[] { 0xCC }));
 
         if (!hit)
             Log("WoW64 step: timeout waiting for EIP (5s)");
@@ -7419,7 +7748,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RefreshCallStack();
     }
 
-    private static string PromptInput(string title, string prompt, string defaultValue = "")
+    private static string? PromptInput(string title, string prompt, string defaultValue = "")
     {
         var dialog = new Window
         {
@@ -7455,7 +7784,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             Margin = new Thickness(0, 8, 0, 0)
         };
 
-        string result = "";
+        // null = dialog cancelled (Cancel / Esc / window closed); "" = confirmed empty input
+        string? result = null;
         var okBtn = new System.Windows.Controls.Button { Content = "OK", Width = 70, Margin = new Thickness(4, 0, 0, 0) };
         var cancelBtn = new System.Windows.Controls.Button { Content = "Cancel", Width = 70, Margin = new Thickness(4, 0, 0, 0) };
 
@@ -7925,14 +8255,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
             var code = await Task.Run(() => _driver.ReadMemory(TargetPid, address, 16));
             if (code == null || code.Length < 6) break;
 
-            // FF 25 XX XX XX XX — JMP [rip + disp32] (6 bytes, indirect jump through IAT)
+            // FF 25 XX XX XX XX — x64: JMP [rip + disp32]; x86: JMP [abs32]
+            // (6 bytes, indirect jump through IAT). On x86 the operand is an
+            // absolute address and the IAT slot is 4 bytes wide.
             if (code[0] == 0xFF && code[1] == 0x25)
             {
-                int disp = BitConverter.ToInt32(code, 2);
-                ulong ptrAddr = address + 6 + (ulong)disp;
-                var ptr = await Task.Run(() => _driver.ReadMemory(TargetPid, ptrAddr, 8));
-                if (ptr == null || ptr.Length < 8) break;
-                ulong target = BitConverter.ToUInt64(ptr, 0);
+                bool is32 = Is32Bit;
+                ulong ptrAddr = is32
+                    ? BitConverter.ToUInt32(code, 2)
+                    : address + 6 + (ulong)(long)BitConverter.ToInt32(code, 2);
+                uint ptrLen = is32 ? 4u : 8u;
+                var ptr = await Task.Run(() => _driver.ReadMemory(TargetPid, ptrAddr, ptrLen));
+                if (ptr == null || ptr.Length < ptrLen) break;
+                ulong target = is32 ? BitConverter.ToUInt32(ptr, 0) : BitConverter.ToUInt64(ptr, 0);
                 Log($"Decompile: thunk JMP [rip] at {FormatAddr(address)} → {FormatAddr(target)}");
                 address = target;
                 continue;
@@ -7948,8 +8283,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            // 48 FF 25 XX XX XX XX — REX.W JMP [rip + disp32] (7 bytes)
-            if (code[0] == 0x48 && code[1] == 0xFF && code[2] == 0x25)
+            // 48 FF 25 XX XX XX XX — REX.W JMP [rip + disp32] (7 bytes; x64 only —
+            // on x86 0x48 is "dec eax")
+            if (!Is32Bit && code[0] == 0x48 && code[1] == 0xFF && code[2] == 0x25)
             {
                 int disp = BitConverter.ToInt32(code, 3);
                 ulong ptrAddr = address + 7 + (ulong)disp;
@@ -8290,6 +8626,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
         DecompileFunction(addr, size);
     }
 
+    /// <summary>
+    /// Log from any thread. A synchronous Dispatcher.Invoke from a background
+    /// thread (debug listener running plugin filters, symbol loader) stalls
+    /// while the UI thread waits for that thread (StopDebugListener → Wait),
+    /// so foreign threads post the message asynchronously instead.
+    /// </summary>
+    private void LogFromAnyThread(string message)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null) return;
+        if (dispatcher.CheckAccess()) Log(message);
+        else dispatcher.InvokeAsync(() => Log(message));
+    }
+
     public void Log(string message)
     {
         string entry = $"[{DateTime.Now:HH:mm:ss}] {message}";
@@ -8301,6 +8651,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _pluginManager.UnloadAll();
+        StopTrapFrameKeeper();   // timer would keep calling into the disposed driver
+        _connWatch?.Stop();
         StopDebugListener();
         _symbols.Dispose();
         _driver.Dispose();

@@ -111,6 +111,12 @@ KfReadMemory(
      * on paged-out or session-space kernel pages.
      */
     if (input->ProcessId == 4 && input->Address >= KERNEL_SPACE_START) {
+        /* Конец диапазона не должен переваливать через 0xFFFFFFFFFFFFFFFF:
+         * иначе чтение «продолжится» с нулевых (пользовательских) адресов. */
+        if (input->Address + input->Size < input->Address) {
+            Irp->IoStatus.Information = 0;
+            return STATUS_INVALID_PARAMETER;
+        }
         bytesRead = KfSafeKernelRead(
             (PVOID)input->Address,
             output,
@@ -211,6 +217,7 @@ KfSafeKernelWrite(
         SIZE_T chunkSize  = PAGE_SIZE - pageOffset;
         PMDL   mdl        = NULL;
         PVOID  mapped      = NULL;
+        BOOLEAN locked     = FALSE;
 
         if (chunkSize > size - written)
             chunkSize = size - written;
@@ -223,6 +230,7 @@ KfSafeKernelWrite(
             if (!mdl) break;
 
             MmProbeAndLockPages(mdl, KernelMode, IoReadAccess);
+            locked = TRUE;
 
             mapped = MmMapLockedPagesSpecifyCache(
                 mdl, KernelMode, MmNonCached, NULL, FALSE, NormalPagePriority);
@@ -247,9 +255,11 @@ KfSafeKernelWrite(
             IoFreeMdl(mdl);
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {
+            /* MmUnlockPages на незапертом MDL — это не исключение, а синий
+             * экран; снимаем замок только если MmProbeAndLockPages прошёл. */
             if (mapped && mdl) MmUnmapLockedPages(mapped, mdl);
             if (mdl) {
-                __try { MmUnlockPages(mdl); } __except(EXCEPTION_EXECUTE_HANDLER) {}
+                if (locked) MmUnlockPages(mdl);
                 IoFreeMdl(mdl);
             }
             break;
@@ -345,6 +355,7 @@ KfWriteMemory(
         PVOID       targetAddr = (PVOID)input->Address;
         ULONG       oldProtect = 0;
         SIZE_T      regionSize = (SIZE_T)input->Size;
+        BOOLEAN     protChanged = FALSE;
 
         KeStackAttachProcess(process, &apcState);
 
@@ -353,6 +364,9 @@ KfWriteMemory(
             status = ZwProtectVirtualMemory(
                 ZwCurrentProcess(), &targetAddr, &regionSize,
                 PAGE_EXECUTE_READWRITE, &oldProtect);
+
+            if (NT_SUCCESS(status))
+                protChanged = TRUE;
 
             if (!NT_SUCCESS(status)) {
                 /* Protection change failed — fall back to direct copy attempt */
@@ -368,17 +382,20 @@ KfWriteMemory(
             RtlCopyMemory((PVOID)(ULONG_PTR)input->Address, data, (SIZE_T)input->Size);
             bytesWritten = (SIZE_T)input->Size;
             status = STATUS_SUCCESS;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
+            bytesWritten = 0;
+        }
 
-            /* Restore original protection */
+        /* Вернуть прежнюю защиту и при сбое записи — раньше после
+         * исключения страница навсегда оставалась RWX. */
+        if (protChanged) {
             targetAddr = (PVOID)input->Address;
             regionSize = (SIZE_T)input->Size;
             ZwProtectVirtualMemory(
                 ZwCurrentProcess(), &targetAddr, &regionSize,
                 oldProtect, &oldProtect);
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
-            status = GetExceptionCode();
-            bytesWritten = 0;
         }
 
         KeUnstackDetachProcess(&apcState);
@@ -404,6 +421,8 @@ KfProtectMemory(
     NTSTATUS  status;
     ULONG     oldProtect = 0;
 
+    Irp->IoStatus.Information = 0;
+
     if (IoStack->Parameters.DeviceIoControl.InputBufferLength < sizeof(KF_PROTECT_MEMORY_IN)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
@@ -413,6 +432,13 @@ KfProtectMemory(
 
     input  = (PKF_PROTECT_MEMORY_IN)Irp->AssociatedIrp.SystemBuffer;
     output = (PKF_PROTECT_MEMORY_OUT)Irp->AssociatedIrp.SystemBuffer;
+
+    /* Только пользовательский диапазон, без переполнения конца —
+     * так же, как в KfReadMemory/KfWriteMemory. */
+    if (input->Address == 0 || input->Address >= 0x00007FFFFFFF0000ULL ||
+        (ULONG64)input->Size > 0x00007FFFFFFF0000ULL - input->Address) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     status = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)input->ProcessId, &process);
     if (!NT_SUCCESS(status)) {

@@ -12,7 +12,8 @@ public class ScriptingPlugin : IKernelFlirtPlugin
 
     public void Initialize(IDebuggerApi api)
     {
-        _engine = new ScriptEngine(api, msg => api.Log.Info($"[Script] {msg}"));
+        // capturePrint: вывод print() возвращается ИИ/MCP в результате, а не только в журнал
+        _engine = new ScriptEngine(api, msg => api.Log.Info($"[Script] {msg}"), capturePrint: true);
         var panel = new ScriptPanel(api);
         api.UI.AddToolPanel("Scripting", panel);
 

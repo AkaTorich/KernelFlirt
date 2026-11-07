@@ -64,7 +64,10 @@ public sealed class ImportReconstructor
                 if (instr.Mnemonic == Iced.Intel.Mnemonic.Call ||
                     instr.Mnemonic == Iced.Intel.Mnemonic.Jmp)
                 {
-                    if (instr.Op0Kind == Iced.Intel.OpKind.Memory)
+                    // Only absolute [disp] (x86) or [rip+disp] (x64) operands — not [reg+disp]
+                    if (instr.Op0Kind == Iced.Intel.OpKind.Memory &&
+                        instr.MemoryIndex == Iced.Intel.Register.None &&
+                        (instr.MemoryBase == Iced.Intel.Register.None || instr.IsIPRelativeMemoryOperand))
                     {
                         ulong memAddr = instr.MemoryDisplacement64;
                         if (_is64 && instr.IsIPRelativeMemoryOperand)
@@ -88,10 +91,12 @@ public sealed class ImportReconstructor
                 }
 
                 // Follow CALL rel32 to look deeper (e.g. into __security_init_cookie)
+                // (32-bit decoder reports rel32 targets as NearBranch32, 64-bit as NearBranch64)
                 if (instr.Mnemonic == Iced.Intel.Mnemonic.Call &&
-                    instr.Op0Kind == Iced.Intel.OpKind.NearBranch64)
+                    (instr.Op0Kind == Iced.Intel.OpKind.NearBranch64 ||
+                     instr.Op0Kind == Iced.Intel.OpKind.NearBranch32))
                 {
-                    ulong callTarget = instr.NearBranch64;
+                    ulong callTarget = instr.NearBranchTarget;
                     byte[]? subCode = _api.Memory.ReadMemory(_api.TargetPid, callTarget, 2048u);
                     if (subCode != null)
                     {
@@ -105,7 +110,9 @@ public sealed class ImportReconstructor
                             if (sub.IsInvalid) break;
                             if ((sub.Mnemonic == Iced.Intel.Mnemonic.Call ||
                                  sub.Mnemonic == Iced.Intel.Mnemonic.Jmp) &&
-                                sub.Op0Kind == Iced.Intel.OpKind.Memory)
+                                sub.Op0Kind == Iced.Intel.OpKind.Memory &&
+                                sub.MemoryIndex == Iced.Intel.Register.None &&
+                                (sub.MemoryBase == Iced.Intel.Register.None || sub.IsIPRelativeMemoryOperand))
                             {
                                 ulong ma = sub.MemoryDisplacement64;
                                 if (_is64 && sub.IsIPRelativeMemoryOperand)
@@ -131,38 +138,49 @@ public sealed class ImportReconstructor
             if (firstIatRef == 0) return false;
 
             // Walk backward to find IAT start
+            // IAT start = lowest API entry reached before a non-API value / long zero run.
+            // (Old "+ (nullRun+1)" arithmetic skipped the first real entry when the loop
+            // ended by the zero-run limit.)
             ulong iatStart = firstIatRef;
+            ulong probe = firstIatRef;
             int nullRun = 0;
             while (nullRun < 16)
             {
-                iatStart -= (ulong)_ptrSize;
-                byte[]? val = _api.Memory.ReadMemory(_api.TargetPid, iatStart, (uint)_ptrSize);
+                probe -= (ulong)_ptrSize;
+                byte[]? val = _api.Memory.ReadMemory(_api.TargetPid, probe, (uint)_ptrSize);
                 if (val == null || val.Length < _ptrSize) break;
                 ulong v = _is64 ? BitConverter.ToUInt64(val, 0) : BitConverter.ToUInt32(val, 0);
                 if (v == 0)
                     nullRun++;
                 else if (_resolver.IsApiAddress(v))
+                {
                     nullRun = 0;
+                    iatStart = probe;
+                }
                 else
                     break;
             }
-            iatStart += (ulong)(_ptrSize * (nullRun + 1));
 
-            // Walk forward to find IAT end
-            ulong iatEnd = firstIatRef;
+            // Walk forward to find IAT end (= just past the last API entry, trailing
+            // zeros/garbage are not part of the IAT)
+            ulong iatEnd = firstIatRef + (ulong)_ptrSize;
+            probe = firstIatRef;
             nullRun = 0;
             while (nullRun < 64)
             {
-                byte[]? val = _api.Memory.ReadMemory(_api.TargetPid, iatEnd, (uint)_ptrSize);
+                byte[]? val = _api.Memory.ReadMemory(_api.TargetPid, probe, (uint)_ptrSize);
                 if (val == null || val.Length < _ptrSize) break;
                 ulong v = _is64 ? BitConverter.ToUInt64(val, 0) : BitConverter.ToUInt32(val, 0);
                 if (v == 0)
                     nullRun++;
                 else if (_resolver.IsApiAddress(v))
+                {
                     nullRun = 0;
+                    iatEnd = probe + (ulong)_ptrSize;
+                }
                 else
                     nullRun++;
-                iatEnd += (ulong)_ptrSize;
+                probe += (ulong)_ptrSize;
             }
 
             IatBase = iatStart;
@@ -210,13 +228,14 @@ public sealed class ImportReconstructor
             if (result != null)
             {
                 var (dll, func) = result.Value;
-                bool byOrd = func.StartsWith('#');
+                ushort ord = 0;
+                bool byOrd = func.StartsWith('#') && ushort.TryParse(func[1..], out ord);
                 Imports.Add(new ReconstructedImport
                 {
                     DllName = dll,
                     FuncName = func,
                     ByOrdinal = byOrd,
-                    Ordinal = byOrd ? ushort.Parse(func[1..]) : (ushort)0,
+                    Ordinal = ord,
                     IatAddress = iatAddr,
                     ResolvedAddress = addr,
                     Valid = true
@@ -254,7 +273,10 @@ public sealed class ImportReconstructor
                 continue;
             }
 
-            if (!imp.Valid) continue;
+            // Unresolved entry: close the current group. Skipping it inside a group would
+            // shift every following ILT entry against its IAT slot (FirstThunk is the
+            // IAT address of the group's first entry, slots must be contiguous).
+            if (!imp.Valid) { currentDll = null; continue; }
 
             if (currentDll == null || !imp.DllName.Equals(currentDll, StringComparison.OrdinalIgnoreCase))
             {

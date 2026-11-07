@@ -305,6 +305,28 @@ class Program
         if (strTableOff + 4 <= limit)
             strTableSize = (int)ReadU32(data, strTableOff);
 
+        // Offsets of the function symbols defined in each section — needed
+        // to know where a function ends when several functions share one section
+        // (objects built without /Gy put them all into a single .text).
+        var symStarts = new Dictionary<int, List<uint>>();
+        for (int sj = 0; sj < numSymbols; )
+        {
+            int so = symTableOffset + sj * 18;
+            if (so + 18 > limit) break;
+            short sn = (short)ReadU16(data, so + 12);
+            ushort st = ReadU16(data, so + 14);
+            byte sc = data[so + 16];
+            // Function boundaries: any EXTERNAL symbol, or a STATIC one typed as a function
+            // (type 0x20). Plain static labels ($LN12@foo — switch cases etc.) lie
+            // inside a function and must not cut it short.
+            if (sn >= 1 && sn <= sections.Count && (sc == 2 || (sc == 3 && (st & 0x30) == 0x20)))
+            {
+                if (!symStarts.TryGetValue(sn, out var lst)) symStarts[sn] = lst = new List<uint>();
+                lst.Add(ReadU32(data, so + 8));
+            }
+            sj += 1 + data[so + 17];
+        }
+
         // Parse symbol table — find EXTERNAL function symbols with section defined
         // Each symbol is 18 bytes
         int si = 0;
@@ -328,7 +350,7 @@ class Program
                 symName = Encoding.ASCII.GetString(data, symOff, 8).TrimEnd('\0');
             }
 
-            // uint value = ReadU32(data, symOff + 8);
+            uint value = ReadU32(data, symOff + 8);   // offset of the symbol inside its section
             short sectionNumber = (short)ReadU16(data, symOff + 12); // 1-based
             // ushort type = ReadU16(data, symOff + 14);
             byte storageClass = data[symOff + 16];
@@ -342,14 +364,23 @@ class Program
                 bool isCode = (sect.Characteristics & 0x20) != 0 // IMAGE_SCN_CNT_CODE
                            || (sect.Characteristics & 0x20000000) != 0; // IMAGE_SCN_MEM_EXECUTE
 
-                if (isCode && sect.RawDataSize >= MinCodeSize && sect.RawDataOffset > 0
+                // Function size = distance to the next symbol in the same section
+                // (or to the section end). Without this every function of a shared
+                // .text got the bytes and the size of the section start.
+                uint funcEnd = sect.RawDataSize;
+                if (symStarts.TryGetValue(sectionNumber, out var starts))
+                    foreach (var s in starts)
+                        if (s > value && s < funcEnd) funcEnd = s;
+                uint funcSize = value < funcEnd ? funcEnd - value : 0;
+
+                if (isCode && funcSize >= MinCodeSize && sect.RawDataOffset > 0
                     && sect.RawDataOffset + sect.RawDataSize <= limit
                     && !string.IsNullOrEmpty(symName))
                 {
-                    // Read section code bytes
-                    int codeLen = (int)Math.Min(sect.RawDataSize, PatternLength);
+                    // Read the function's own leading bytes (symbol value = offset in section)
+                    int codeLen = (int)Math.Min(funcSize, PatternLength);
                     var codeBytes = new byte[codeLen];
-                    Array.Copy(data, sect.RawDataOffset, codeBytes, 0, codeLen);
+                    Array.Copy(data, sect.RawDataOffset + (int)value, codeBytes, 0, codeLen);
 
                     // Collect relocation offsets within the pattern range
                     // (these bytes will be wildcards since they're fixup targets)
@@ -359,12 +390,13 @@ class Program
                         int rOff = sect.RelocOffset + ri * 10;
                         if (rOff + 10 > limit) break;
                         uint relocVa = ReadU32(data, rOff);
-                        // Each reloc covers 4 bytes (rel32/addr32)
-                        for (int b = 0; b < 4; b++)
+                        ushort relocType = ReadU16(data, rOff + 8);
+                        int fixLen = RelocFixupSize(machine, relocType);
+                        for (int b = 0; b < fixLen; b++)
                         {
-                            int byteOff = (int)relocVa + b;
+                            long byteOff = (long)relocVa - value + b;   // relative to function start
                             if (byteOff >= 0 && byteOff < codeLen)
-                                relocOffsets.Add(byteOff);
+                                relocOffsets.Add((int)byteOff);
                         }
                     }
 
@@ -377,7 +409,7 @@ class Program
                             Name = cleanName,
                             CodeBytes = codeBytes,
                             RelocOffsets = relocOffsets,
-                            TotalSize = (int)sect.RawDataSize
+                            TotalSize = (int)funcSize
                         });
                     }
                 }
@@ -416,11 +448,10 @@ class Program
             // CRC length and CRC16 (00 0000 — skip for now)
             sb.Append(" 00 0000");
 
-            // Total length : offset
-            sb.Append($" {entry.TotalSize:X4}:0000");
-
-            // Function name
-            sb.Append($" {entry.Name}");
+            // Total length, then the public name as ":offset name" — a separate token,
+            // as IDA writes it: "... 00 0000 002F :0000 _function_name".
+            sb.Append($" {entry.TotalSize:X4}");
+            sb.Append($" :0000 {entry.Name}");
 
             writer.WriteLine(sb.ToString());
         }
@@ -444,6 +475,27 @@ class Program
             return "";
 
         return name;
+    }
+
+    /// <summary>How many bytes a COFF relocation patches (they become ".." in the pattern).</summary>
+    static int RelocFixupSize(ushort machine, ushort type)
+    {
+        if (machine == 0x8664)
+        {
+            return type switch
+            {
+                0x0001 => 8,   // IMAGE_REL_AMD64_ADDR64
+                0x000A => 2,   // IMAGE_REL_AMD64_SECTION
+                0x0000 => 0,   // IMAGE_REL_AMD64_ABSOLUTE (no fixup)
+                _      => 4,   // ADDR32, ADDR32NB, REL32..REL32_5, SECREL, ...
+            };
+        }
+        return type switch
+        {
+            0x000A => 2,       // IMAGE_REL_I386_SECTION
+            0x0000 => 0,       // IMAGE_REL_I386_ABSOLUTE
+            _      => 4,       // DIR32, DIR32NB, REL32, SECREL, ...
+        };
     }
 
     static ushort ReadU16(byte[] data, int offset)

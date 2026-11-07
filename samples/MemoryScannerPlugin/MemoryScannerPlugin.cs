@@ -251,8 +251,11 @@ public class Plugin : IKernelFlirtPlugin
         _progress.IsIndeterminate = false;
         _progress.Value = 0;
 
+        try
+        {
         var modules = _api.Symbols.GetModules();
-        var regions = BuildScanRegions(modules, rangeIdx, pid);
+        // Region probing issues one driver read per 64KB — keep it off the UI thread.
+        var regions = await Task.Run(() => BuildScanRegions(modules, rangeIdx, pid, ct));
 
         _statusText.Text = $"Scanning {regions.Count} region(s) for {pattern.Length}-byte pattern...";
         _api.Log.Info($"[Scanner] Pattern: {FormatPattern(pattern)} ({pattern.Length} bytes, {regions.Count} regions)");
@@ -278,7 +281,13 @@ public class Plugin : IKernelFlirtPlugin
                     if (data != null && data.Length > 0)
                     {
                         int limit = data.Length - pattern.Length;
-                        for (int i = 0; i <= limit; i += alignment)
+                        // Alignment is relative to the absolute address, not to the chunk
+                        // (chunks start at readSize - overlap steps, which are unaligned).
+                        ulong chunkAddr = baseAddr + offset;
+                        int first = alignment > 1
+                            ? (int)((ulong)(alignment - (int)(chunkAddr % (ulong)alignment)) % (ulong)alignment)
+                            : 0;
+                        for (int i = first; i <= limit; i += alignment)
                         {
                             if (ct.IsCancellationRequested) break;
                             if (!MatchAt(data, i, pattern)) continue;
@@ -332,6 +341,9 @@ public class Plugin : IKernelFlirtPlugin
                         }
                     }
 
+                    // Last chunk of the region — don't re-read its tail as "overlap"
+                    if (offset + readSize >= size) break;
+
                     // Advance with overlap to catch patterns spanning chunks
                     offset += readSize > overlap ? readSize - overlap : readSize;
                 }
@@ -341,18 +353,27 @@ public class Plugin : IKernelFlirtPlugin
                 Application.Current?.Dispatcher.BeginInvoke(() => _progress.Value = pct);
             }
             done:;
-        }, ct);
+        });
 
-        _grid.ItemsSource = _results;
-        _scanBtn.IsEnabled = true;
-        _stopBtn.IsEnabled = false;
-        _progress.Visibility = Visibility.Collapsed;
         _statusText.Text = $"Done — {_results.Count} result(s)";
         _api.Log.Info($"[Scanner] Scan complete: {_results.Count} result(s)");
+        }
+        catch (Exception ex)
+        {
+            _statusText.Text = $"Scan failed: {ex.Message}";
+            _api.Log.Error($"[Scanner] Scan failed: {ex.Message}");
+        }
+        finally
+        {
+            _grid.ItemsSource = _results;
+            _scanBtn.IsEnabled = true;
+            _stopBtn.IsEnabled = false;
+            _progress.Visibility = Visibility.Collapsed;
+        }
     }
 
     private List<(ulong baseAddr, ulong size, string modName)> BuildScanRegions(
-        IReadOnlyList<PluginModuleInfo> modules, int rangeIdx, uint pid)
+        IReadOnlyList<PluginModuleInfo> modules, int rangeIdx, uint pid, CancellationToken ct)
     {
         var regions = new List<(ulong, ulong, string)>();
 
@@ -379,34 +400,39 @@ public class Plugin : IKernelFlirtPlugin
             foreach (var m in modules)
                 regions.Add((m.BaseAddress, m.Size, m.Name));
 
-            // Probe gaps between modules for heap/stack/mapped memory
+            // Probe gaps between modules for heap/stack/mapped memory.
+            // On x64 a gap can be terabytes (one driver read per 64KB = billions of
+            // reads), so every gap is capped like the tail after the last module.
+            const ulong MAX_GAP_PROBE = 256UL * 1024 * 1024;
             var sorted = modules.OrderBy(m => m.BaseAddress).ToList();
             ulong lastEnd = start;
 
             foreach (var m in sorted)
             {
+                if (ct.IsCancellationRequested) return regions;
                 if (m.BaseAddress > lastEnd)
-                    ProbeAndAddRegions(regions, pid, lastEnd, m.BaseAddress - lastEnd);
-                lastEnd = m.BaseAddress + m.Size;
+                    ProbeAndAddRegions(regions, pid, lastEnd, Math.Min(m.BaseAddress - lastEnd, MAX_GAP_PROBE), ct);
+                lastEnd = Math.Max(lastEnd, m.BaseAddress + m.Size);
             }
 
             // After last module, probe up to 256MB more
-            ulong probeEnd = Math.Min(lastEnd + 256 * 1024 * 1024, end);
-            if (probeEnd > lastEnd)
-                ProbeAndAddRegions(regions, pid, lastEnd, probeEnd - lastEnd);
+            ulong probeEnd = Math.Min(lastEnd + MAX_GAP_PROBE, end);
+            if (probeEnd > lastEnd && !ct.IsCancellationRequested)
+                ProbeAndAddRegions(regions, pid, lastEnd, probeEnd - lastEnd, ct);
         }
 
         return regions;
     }
 
     private void ProbeAndAddRegions(List<(ulong, ulong, string)> regions,
-        uint pid, ulong start, ulong size)
+        uint pid, ulong start, ulong size, CancellationToken ct)
     {
         const ulong PROBE_STEP = 0x10000; // 64KB
         ulong regionStart = 0;
 
         for (ulong off = 0; off < size; off += PROBE_STEP)
         {
+            if (ct.IsCancellationRequested) break;
             var probe = _api.Memory.ReadMemory(pid, start + off, 1);
             if (probe != null && probe.Length > 0)
             {

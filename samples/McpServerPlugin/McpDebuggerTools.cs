@@ -708,7 +708,9 @@ public class McpDebuggerTools
                 }
             }
 
-            prev     = chunk;
+            // A short read means prev's tail does not end at start+scanned+read —
+            // using it as overlap would shift the next chunk's hit addresses.
+            prev     = chunk.Length == read ? chunk : null;
             scanned += read;
         }
 
@@ -783,7 +785,7 @@ public class McpDebuggerTools
     {
         var addr  = ParseHex(a.GetProperty("address").GetString()!);
         int count = 20;
-        if (a.TryGetProperty("count", out var ce)) count = Math.Min(ce.GetInt32(), 50);
+        if (a.TryGetProperty("count", out var ce)) count = Math.Clamp(ce.GetInt32(), 1, 50);
 
         var code = _api.Memory.ReadMemory(_api.TargetPid, addr, (uint)(count * 15));
         if (code is null || code.Length == 0) return $"Failed to read memory at 0x{addr:X}";
@@ -833,13 +835,21 @@ public class McpDebuggerTools
         OnUi(() => _api.UI.DecompileFunction(addr));
 
         var last = OnUi(() => _api.UI.GetDecompiledCode());
-        while (true)
+        // Bounded wait: if RetDec fails or yields the same text as before (same function
+        // decompiled again) the old loop never ended and hung the MCP request forever.
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string code = last;
+        while (sw.ElapsedMilliseconds < 60_000)
         {
             Thread.Sleep(200);
-            var code = OnUi(() => _api.UI.GetDecompiledCode());
+            code = OnUi(() => _api.UI.GetDecompiledCode());
             if (!string.IsNullOrEmpty(code) && code != last && !code.Contains("Decompiling..."))
                 return code.Length > 3000 ? code[..3000] + "\n// ... (truncated)" : code;
         }
+        if (!string.IsNullOrEmpty(code) && !code.Contains("Decompiling..."))
+            return (code.Length > 3000 ? code[..3000] + "\n// ... (truncated)" : code)
+                   + "\n// (decompiler output did not change within 60 s — may be the previous result)";
+        return $"Error: decompilation of 0x{addr:X} timed out after 60 s";
     }
 
     // ── Symbols / Modules ────────────────────────────────────────────────────
@@ -1170,7 +1180,14 @@ public class McpDebuggerTools
     private string ExecDumpPeb()
     {
         if (!_api.IsBreakState) return "Error: process must be in break state";
-        var (peb64, _) = _api.Process.GetPebAddress(_api.TargetPid);
+        var (peb64, peb32Addr) = _api.Process.GetPebAddress(_api.TargetPid);
+
+        // WOW64 (x86) target: the program itself checks the 32-bit PEB, whose layout
+        // differs (BeingDebugged 0x02, ImageBase 0x08, Ldr 0x0C, ProcessParameters 0x10,
+        // ProcessHeap 0x18, NumberOfProcessors 0x64, NtGlobalFlag 0x68, OS version 0xA4/0xA8).
+        if (_api.Is32Bit && peb32Addr != 0)
+            return DumpPeb32(peb32Addr);
+
         if (peb64 == 0) return "Failed to get PEB address";
 
         // Read first 0x400 bytes of PEB
@@ -1230,6 +1247,62 @@ public class McpDebuggerTools
         return sb.ToString();
     }
 
+    private string DumpPeb32(ulong peb32)
+    {
+        var peb = _api.Memory.ReadMemory(_api.TargetPid, peb32, 0x250);
+        if (peb is null || peb.Length < 0xAC) return $"Failed to read PEB32 at 0x{peb32:X}";
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"PEB32 @ 0x{peb32:X} (WOW64)");
+
+        byte beingDebugged = peb[0x02];
+        uint imageBase     = BitConverter.ToUInt32(peb, 0x08);
+        uint ldr           = BitConverter.ToUInt32(peb, 0x0C);
+        uint procParams    = BitConverter.ToUInt32(peb, 0x10);
+        uint procHeap      = BitConverter.ToUInt32(peb, 0x18);
+        uint numProc       = BitConverter.ToUInt32(peb, 0x64);
+        uint ntGlobalFlag  = BitConverter.ToUInt32(peb, 0x68);
+        uint osMajor       = BitConverter.ToUInt32(peb, 0xA4);
+        uint osMinor       = BitConverter.ToUInt32(peb, 0xA8);
+
+        sb.AppendLine($"  BeingDebugged    : {beingDebugged}");
+        sb.AppendLine($"  ImageBaseAddress : 0x{imageBase:X}");
+        sb.AppendLine($"  Ldr              : 0x{ldr:X}");
+        sb.AppendLine($"  ProcessParameters: 0x{procParams:X}");
+        sb.AppendLine($"  ProcessHeap      : 0x{procHeap:X}");
+        sb.AppendLine($"  NtGlobalFlag     : 0x{ntGlobalFlag:X} {((ntGlobalFlag & 0x70) != 0 ? "(DEBUGGER FLAGS SET)" : "(clean)")}");
+        sb.AppendLine($"  NumberOfProcessors: {numProc}");
+        sb.AppendLine($"  OSVersion        : {osMajor}.{osMinor}");
+
+        // RTL_USER_PROCESS_PARAMETERS32: ImagePathName at 0x38, CommandLine at 0x40
+        if (procParams != 0)
+        {
+            var pp = _api.Memory.ReadMemory(_api.TargetPid, procParams, 0x48);
+            if (pp != null && pp.Length >= 0x48)
+            {
+                ushort imgLen = BitConverter.ToUInt16(pp, 0x38);
+                uint   imgBuf = BitConverter.ToUInt32(pp, 0x3C);
+                if (imgLen > 0 && imgBuf != 0)
+                {
+                    var imgData = _api.Memory.ReadMemory(_api.TargetPid, imgBuf, imgLen);
+                    if (imgData != null)
+                        sb.AppendLine($"  ImagePathName    : {Encoding.Unicode.GetString(imgData)}");
+                }
+
+                ushort cmdLen = BitConverter.ToUInt16(pp, 0x40);
+                uint   cmdBuf = BitConverter.ToUInt32(pp, 0x44);
+                if (cmdLen > 0 && cmdBuf != 0)
+                {
+                    var cmdData = _api.Memory.ReadMemory(_api.TargetPid, cmdBuf, Math.Min(cmdLen, (ushort)512));
+                    if (cmdData != null)
+                        sb.AppendLine($"  CommandLine      : {Encoding.Unicode.GetString(cmdData)}");
+                }
+            }
+        }
+
+        return sb.ToString();
+    }
+
     private string ExecDumpTeb()
     {
         if (!_api.IsBreakState) return "Error: process must be in break state";
@@ -1253,33 +1326,57 @@ public class McpDebuggerTools
         // Actually the most reliable way: scan a few pages before PEB for the self-pointer pattern.
 
         // Try common TEB locations (usually TEB is at PEB ± small offset, on same page range)
-        ulong teb = 0;
-        for (long delta = 0x1000; delta <= 0x10000; delta += 0x1000)
+        // Every thread has its own TEB near the PEB: take the one whose ClientId.UniqueThread
+        // (TEB64+0x48) is the selected thread; the first self-pointer match was any thread's TEB.
+        uint selTid = _api.SelectedThreadId;
+        ulong teb = 0, anyTeb = 0;
+        for (long delta = 0x1000; delta <= 0x40000 && teb == 0; delta += 0x1000)
         {
-            ulong candidate = peb64 + (ulong)delta;
-            var probe = _api.Memory.ReadMemory(_api.TargetPid, candidate + 0x30, 8);
-            if (probe != null && BitConverter.ToUInt64(probe, 0) == candidate)
+            foreach (var candidate in new[] { peb64 + (ulong)delta, peb64 - (ulong)delta })
             {
-                teb = candidate; break;
-            }
-            candidate = peb64 - (ulong)delta;
-            if (candidate > 0x10000) // sanity
-            {
-                probe = _api.Memory.ReadMemory(_api.TargetPid, candidate + 0x30, 8);
-                if (probe != null && BitConverter.ToUInt64(probe, 0) == candidate)
-                {
-                    teb = candidate; break;
-                }
+                if (candidate <= 0x10000) continue; // sanity
+                var probe = _api.Memory.ReadMemory(_api.TargetPid, candidate + 0x30, 0x20);
+                if (probe == null || probe.Length < 0x20 || BitConverter.ToUInt64(probe, 0) != candidate)
+                    continue;
+                if (anyTeb == 0) anyTeb = candidate;
+                if (BitConverter.ToUInt32(probe, 0x18) == selTid) { teb = candidate; break; }
             }
         }
+        bool tidMatched = teb != 0;
+        if (teb == 0) teb = anyTeb;
 
         if (teb == 0) return "Could not locate TEB (self-pointer scan failed)";
+
+        // WOW64 (x86) target: the 32-bit TEB lies at TEB64+0x2000 and holds the stack,
+        // LastErrorValue etc. the program actually uses (TEB64 describes the WOW64 x64 stack).
+        if (_api.Is32Bit)
+        {
+            ulong teb32 = teb + 0x2000;
+            var d32 = _api.Memory.ReadMemory(_api.TargetPid, teb32, 0x1000);
+            if (d32 != null && d32.Length >= 0x38 && BitConverter.ToUInt32(d32, 0x18) == (uint)teb32)
+            {
+                var sb32 = new StringBuilder();
+                sb32.AppendLine($"TEB32 @ 0x{teb32:X} (WOW64, TEB64 @ 0x{teb:X}){(tidMatched ? "" : " — selected thread not found, showing another thread")}");
+                uint sBase = BitConverter.ToUInt32(d32, 0x04);
+                uint sLim  = BitConverter.ToUInt32(d32, 0x08);
+                sb32.AppendLine($"  Self            : 0x{BitConverter.ToUInt32(d32, 0x18):X}");
+                sb32.AppendLine($"  ProcessId       : {BitConverter.ToUInt32(d32, 0x20)}");
+                sb32.AppendLine($"  ThreadId        : {BitConverter.ToUInt32(d32, 0x24)}");
+                sb32.AppendLine($"  StackBase       : 0x{sBase:X}");
+                sb32.AppendLine($"  StackLimit      : 0x{sLim:X}");
+                sb32.AppendLine($"  Stack size      : 0x{sBase - sLim:X} ({(sBase - sLim) / 1024} KB)");
+                sb32.AppendLine($"  PEB             : 0x{BitConverter.ToUInt32(d32, 0x30):X}");
+                uint le32 = BitConverter.ToUInt32(d32, 0x34);
+                sb32.AppendLine($"  LastErrorValue  : 0x{le32:X} ({le32})");
+                return sb32.ToString();
+            }
+        }
 
         var data = _api.Memory.ReadMemory(_api.TargetPid, teb, 0x1800);
         if (data is null) return $"Failed to read TEB at 0x{teb:X}";
 
         var sb = new StringBuilder();
-        sb.AppendLine($"TEB @ 0x{teb:X}");
+        sb.AppendLine($"TEB @ 0x{teb:X}{(tidMatched ? "" : " — selected thread not found, showing another thread")}");
 
         ulong stackBase  = BitConverter.ToUInt64(data, 0x08);
         ulong stackLimit = BitConverter.ToUInt64(data, 0x10);
@@ -1302,7 +1399,7 @@ public class McpDebuggerTools
         if (data.Length > 0x17F0)
         {
             ushort sameTebFlags = BitConverter.ToUInt16(data, 0x17EE);
-            sb.AppendLine($"  SameTebFlags    : 0x{sameTebFlags:X}{((sameTebFlags & 0x02) != 0 ? " (DbgInDebugger SET)" : "")}");
+            sb.AppendLine($"  SameTebFlags    : 0x{sameTebFlags:X}{((sameTebFlags & 0x02) != 0 ? " (InDebugPrint SET)" : "")}");
         }
 
         return sb.ToString();
@@ -1485,18 +1582,26 @@ public class McpDebuggerTools
             dllName = Encoding.ASCII.GetString(dllNameData, 0, e < 0 ? dllNameData.Length : e);
         }
 
+        // Corrupted/packed headers can hold huge counts: cap them so N*4 does not overflow
+        // uint and we do not request gigabytes from the driver.
+        if (numFuncs > 0x10000 || numNames > 0x10000)
+            return $"Export directory looks corrupted (NumberOfFunctions={numFuncs}, NumberOfNames={numNames})";
+        uint shown = Math.Min(numNames, 500u);
+
         var funcsData = _api.Memory.ReadMemory(_api.TargetPid, baseAddr + funcsRva, numFuncs * 4);
-        var namesData = _api.Memory.ReadMemory(_api.TargetPid, baseAddr + namesRva, numNames * 4);
-        var ordsData  = _api.Memory.ReadMemory(_api.TargetPid, baseAddr + ordsRva,  numNames * 2);
+        var namesData = _api.Memory.ReadMemory(_api.TargetPid, baseAddr + namesRva, shown * 4);
+        var ordsData  = _api.Memory.ReadMemory(_api.TargetPid, baseAddr + ordsRva,  shown * 2);
         if (funcsData is null || namesData is null || ordsData is null) return "Failed to read export tables";
 
         var sb = new StringBuilder();
         sb.AppendLine($"Exports from {dllName} ({numNames} named, {numFuncs} total, ordinal base {ordBase}):");
 
-        for (int i = 0; i < (int)numNames && i < 500; i++)
+        for (int i = 0; i < (int)shown; i++)
         {
+            if (i * 4 + 4 > namesData.Length || i * 2 + 2 > ordsData.Length) break;
             uint fnameRva = BitConverter.ToUInt32(namesData, i * 4);
             ushort ord    = BitConverter.ToUInt16(ordsData, i * 2);
+            if (ord * 4 + 4 > funcsData.Length) continue; // ordinal index outside AddressOfFunctions
             uint   funcRva = BitConverter.ToUInt32(funcsData, ord * 4);
 
             var fnameData = _api.Memory.ReadMemory(_api.TargetPid, baseAddr + fnameRva, 128);
@@ -1535,7 +1640,9 @@ public class McpDebuggerTools
         while (reader.CanReadByte && results.Count < 100)
         {
             var instr = dec.Decode();
-            if (instr.IsInvalid) { dec.IP += 1; reader.Position = (int)(dec.IP - mainMod.BaseAddress); continue; }
+            // Resync one byte after the start of the invalid instruction
+            // (dec.IP already moved past it, "+= 1" skipped an extra byte).
+            if (instr.IsInvalid) { dec.IP = instr.IP + 1; reader.Position = (int)(dec.IP - mainMod.BaseAddress); continue; }
 
             // Check for relative call/jmp to target
             if (instr.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch)
@@ -1558,11 +1665,19 @@ public class McpDebuggerTools
             {
                 for (int i = 0; i < instr.OpCount; i++)
                 {
-                    if (instr.GetOpKind(i) == OpKind.Memory && instr.MemoryBase == Register.RIP)
+                    if (instr.GetOpKind(i) != OpKind.Memory) continue;
+                    if (instr.MemoryBase == Register.RIP)
                     {
                         ulong addr = instr.IPRelativeMemoryAddress;
                         if (addr == target)
                             results.Add((instr.IP, "LEA"));
+                    }
+                    // x86 has no RIP-relative addressing: LEA reg,[abs32]
+                    else if (_api.Is32Bit && instr.MemoryBase == Register.None
+                             && instr.MemoryIndex == Register.None
+                             && (uint)instr.MemoryDisplacement64 == target)
+                    {
+                        results.Add((instr.IP, "LEA"));
                     }
                 }
             }
@@ -1670,7 +1785,7 @@ public class McpDebuggerTools
         if (a.TryGetProperty("address", out var ap))
         {
             start = ParseHex(ap.GetString()!);
-            size  = a.TryGetProperty("size", out var sp) ? (uint)Math.Min(sp.GetInt64(), 1024 * 1024) : 0x10000;
+            size  = a.TryGetProperty("size", out var sp) ? (uint)Math.Clamp(sp.GetInt64(), 1, 1024 * 1024) : 0x10000;
         }
         else
         {
@@ -2008,9 +2123,11 @@ foreach (var r in regs.Where(r => !r.IsFlag))
 var target = Addr("ws2_32!send");
 api.OnDebugEventFilter += evt => {
     if (evt.Address != target) return false;
-    var buf = ReadPtr(Reg("RDX"));
-    var len = (int)Reg("R8");
-    print($"send({len}): {Encoding.ASCII.GetString(ReadMem(buf, (uint)Math.Min(len, 128)))}");
+    // registers of the thread that hit the BP (Reg() reads the selected thread); RDX = buf itself
+    var r = api.Memory.ReadRegisters(evt.ProcessId, evt.ThreadId);
+    ulong buf = r.First(x => x.Name == "RDX").Value;
+    var len = (int)r.First(x => x.Name == "R8").Value;
+    print($"send({len}): {Encoding.ASCII.GetString(ReadMem(buf, (uint)Math.Min(len, 128)) ?? Array.Empty<byte>())}");
     return false;
 };
 api.Breakpoints.SetBreakpoint(api.TargetPid, 0, target, PluginBreakpointType.Software);

@@ -175,6 +175,18 @@ public sealed class NetworkPanel : DockPanel
         _api.Log.Info("[NetMon] Stopped");
     }
 
+    /// <summary>Restore button state after the engine was stopped externally (target disconnected).
+    /// May be called from any thread.</summary>
+    public void ResetAfterStop()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            _btnStart.IsEnabled = true;
+            _btnStop.IsEnabled = false;
+            _statusText.Text = "Stopped (disconnected)";
+        });
+    }
+
     private void OnNetEventReceived(NetEvent evt)
     {
         Application.Current?.Dispatcher.BeginInvoke(() =>
@@ -213,7 +225,22 @@ public sealed class NetworkPanel : DockPanel
         };
         if (dlg.ShowDialog() != true) return;
 
-        using var writer = new StreamWriter(dlg.FileName, false, Encoding.UTF8);
+        // An I/O error (file locked, no access) in a click handler would otherwise
+        // escape to the host's dispatcher as an unhandled exception.
+        try
+        {
+            WriteCsv(dlg.FileName);
+            _api.Log.Info($"[NetMon] Exported {_events.Count} events to {dlg.FileName}");
+        }
+        catch (Exception ex)
+        {
+            _api.Log.Error($"[NetMon] Export failed: {ex.Message}");
+        }
+    }
+
+    private void WriteCsv(string fileName)
+    {
+        using var writer = new StreamWriter(fileName, false, Encoding.UTF8);
         writer.WriteLine("Index,Time,TID,Direction,Function,Socket,Size,Details,Preview,Return");
         foreach (var evt in _events)
         {
@@ -228,7 +255,6 @@ public sealed class NetworkPanel : DockPanel
             writer.Write(CsvEsc(evt.Preview)); writer.Write(',');
             writer.WriteLine(CsvEsc(evt.ReturnValue));
         }
-        _api.Log.Info($"[NetMon] Exported {_events.Count} events to {dlg.FileName}");
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────

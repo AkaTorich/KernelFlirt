@@ -175,6 +175,13 @@ C# REPL scripting guide: all shortcuts and API methods with parameters, 12 data 
 
 Output: `bin/Driver/`, `bin/Loader/`, `bin/Relay/`, `bin/UI/` (+ plugins + themes), `bin/Console/`
 
+GitHub Actions (`.github/workflows/build.yml`) builds everything on every push; pushing a `v*` tag
+publishes a release with the matching `CHANGELOG.md` section and the packaged `bin/`.
+
+**Test target:** `tests/KfTestDriver/` — a minimal driver that sums 1..1000 once per second
+(set a breakpoint on `KfTestWork`). Install it on the VM with `Scripts/install_test_driver.ps1`
+(the script and `KfTestDriver.sys` must be in the same folder).
+
 ## Safety
 
 - **VM only** — intended for virtual machines with testsigning enabled

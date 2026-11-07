@@ -36,7 +36,9 @@ typedef struct _SYSTEM_KERNEL_DEBUGGER_INFORMATION {
 
 static PUCHAR  g_NtQsiAddr        = NULL;    /* Address of NtQuerySystemInformation */
 static PUCHAR  g_NtQsiTrampoline  = NULL;    /* Trampoline: fixed bytes + jmp back  */
-static UCHAR   g_NtQsiOrigBytes[14] = {0};   /* Saved original 14 bytes            */
+/* Сохраняется copyLen байт, а это 14 + хвост последней команды (до ~28).
+ * Раньше массив был на 14 байт — копирование затирало соседние переменные. */
+static UCHAR   g_NtQsiOrigBytes[32] = {0};   /* Saved original bytes (copyLen)     */
 static BOOLEAN g_NtQsiHookActive  = FALSE;
 static ULONG   g_NtQsiCopyLen     = 0;       /* Actual bytes copied to trampoline  */
 
@@ -114,6 +116,11 @@ static ULONG DecodeInsnLength(const UCHAR *p, BOOLEAN *isRipRelative)
     /* Two-byte opcode (0F xx) */
     if (opcode == 0x0F) {
         opcode = *p++;
+        /* Jcc rel32 (0F 80..8F) — относительный переход: перенесённый в
+         * трамплин без пересчёта, он прыгнет в мусор. Трёхбайтовые коды
+         * (0F 38 / 0F 3A) этот декодер не разбирает. Отказываемся. */
+        if ((opcode >= 0x80 && opcode <= 0x8F) || opcode == 0x38 || opcode == 0x3A)
+            return 0;
         /* Common 2-byte opcodes with ModRM */
         hasModRM = TRUE;
         /* 0F 1F = NOP with ModRM, 0F B6/B7/BE/BF = MOVZX/MOVSX */
@@ -186,7 +193,10 @@ static ULONG DecodeInsnLength(const UCHAR *p, BOOLEAN *isRipRelative)
             p += 4; /* disp32 */
         }
         else if (mod == 0 && rm == 4) {
-            p++; /* SIB byte */
+            UCHAR sib = *p++; /* SIB byte */
+            /* SIB с base=101 при mod=00 — за ним идёт disp32 без базы.
+             * Без этого длина команды занижалась на 4 байта. */
+            if ((sib & 7) == 5) p += 4;
         }
         else if (mod == 1) {
             if (rm == 4) p++; /* SIB */
@@ -200,7 +210,7 @@ static ULONG DecodeInsnLength(const UCHAR *p, BOOLEAN *isRipRelative)
 
         /* Check for immediate operand */
         if (opcode == 0x83) p += 1; /* imm8 */
-        if (opcode == 0x81) p += 4; /* imm32 */
+        if (opcode == 0x81) p += hasOpSize ? 2 : 4; /* imm16 при префиксе 66, иначе imm32 */
     }
 
     return (ULONG)(p - start);
@@ -447,6 +457,13 @@ NTSTATUS KfInstallNtQsiHook(void)
         numInsns++;
     }
 
+    /* Цикл мог остановиться на 8 командах, не набрав 14 байт: тогда переход
+     * из 14 байт затёр бы команды, не попавшие в трамплин, — синий экран. */
+    if (copyLen < 14 || copyLen > sizeof(g_NtQsiOrigBytes)) {
+        DbgPrint("[KernelFlirt] NtQsiHook: unsupported prologue length %u\n", copyLen);
+        return STATUS_NOT_SUPPORTED;
+    }
+
     DbgPrint("[KernelFlirt] NtQsiHook: will copy %u bytes (%u instructions)\n", copyLen, numInsns);
     g_NtQsiCopyLen = copyLen;
 
@@ -536,8 +553,9 @@ void KfRemoveNtQsiHook(void)
 
     /* Do NOT free the trampoline here — a thread could still be executing
      * inside it.  The trampoline is only 32 bytes, so leaking it is fine.
-     * It will be freed on next install or driver unload via KfNtQsiCleanup(). */
-    g_OrigNtQsi = NULL;
+     * g_OrigNtQsi НЕ обнуляем: поток, уже вошедший в KfNtQsiHandler, должен
+     * дойти до настоящей функции через трамплин (он остаётся рабочим).
+     * Раньше такой вызов получал STATUS_NOT_IMPLEMENTED вместо ответа. */
     g_NtQsiAddr = NULL;
     g_NtQsiCopyLen = 0;
 
@@ -547,7 +565,17 @@ void KfRemoveNtQsiHook(void)
 /* Call from DriverUnload — restore original bytes, leak trampoline */
 void KfNtQsiCleanup(void)
 {
+    BOOLEAN wasActive = g_NtQsiHookActive;
+
     KfRemoveNtQsiHook();
+
+    /* После выгрузки код KfNtQsiHandler исчезнет. Даём потокам, которые
+     * успели войти в обработчик до снятия перехвата, выйти из него. */
+    if (wasActive) {
+        LARGE_INTEGER delay;
+        delay.QuadPart = -10 * 1000 * 200;  /* 200 мс */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
     /* Trampoline is never freed — 32 bytes leaked until reboot. Safe. */
 }
 

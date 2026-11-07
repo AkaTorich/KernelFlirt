@@ -60,10 +60,15 @@ public sealed class FlirtScanner
         foreach (var mod in modules)
         {
             var captured = totalDone;
-            var matches = ScanModule(mod, (current, _) =>
-                progress?.Invoke(captured + current, totalFunctions));
+            int modFunctions = 0;
+            var matches = ScanModule(mod, (current, total) =>
+            {
+                modFunctions = total;
+                progress?.Invoke(captured + current, totalFunctions);
+            });
             results.AddRange(matches);
-            totalDone += matches.Count > 0 ? matches.Count : 0;
+            // Advance by functions scanned in this module (not by match count)
+            totalDone += modFunctions;
         }
 
         progress?.Invoke(totalFunctions, totalFunctions);
@@ -83,17 +88,18 @@ public sealed class FlirtScanner
         // Validate MZ + PE
         if (headers[0] != 'M' || headers[1] != 'Z') return results;
         uint peOffset = BitConverter.ToUInt32(headers, 0x3C);
-        if (peOffset + 0x18 > headers.Length) return results;
+        if (peOffset > (uint)headers.Length - 0x1A) return results; // need PE sig + COFF + Magic
         if (headers[peOffset] != 'P' || headers[peOffset + 1] != 'E') return results;
 
         ushort magic = BitConverter.ToUInt16(headers, (int)peOffset + 0x18);
         bool is64 = magic == 0x20B;
 
-        // Get section info for bulk reads
+        // Get section info for bulk reads.
+        // Section table follows the optional header whose size is SizeOfOptionalHeader (COFF+0x10);
+        // it is not always the default 224/240 bytes.
         int sectionCount = BitConverter.ToUInt16(headers, (int)peOffset + 6);
-        int sectionTableOffset = is64
-            ? (int)peOffset + 24 + 240  // PE + COFF header(24) + optional header64(240)
-            : (int)peOffset + 24 + 224; // PE + COFF header(24) + optional header32(224)
+        int sizeOfOptHeader = BitConverter.ToUInt16(headers, (int)peOffset + 0x14);
+        int sectionTableOffset = (int)peOffset + 24 + sizeOfOptHeader;
 
         // Collect executable sections (bulk read to avoid per-function kernel round-trips)
         var execSections = new List<(uint rva, uint vsize, byte[]? data)>();
@@ -142,13 +148,15 @@ public sealed class FlirtScanner
             ulong funcVa = baseAddr + funcRva;
             var existingSymbol = _api.Symbols.ResolveAddress(funcVa);
 
+            // ResolveAddress falls back to "module+0x1234" / "nearest+0x10" for any address
+            // inside a module — only an exact name (no displacement) is a real symbol.
             results.Add(new FlirtMatch
             {
                 FunctionName = match.Name,
                 Address = funcVa,
                 ModuleName = module.Name,
                 PatternLength = match.LeadingPattern.Length,
-                AlreadyHasSymbol = !string.IsNullOrEmpty(existingSymbol)
+                AlreadyHasSymbol = !string.IsNullOrEmpty(existingSymbol) && !existingSymbol.Contains("+0x")
             });
         }
 
@@ -157,7 +165,8 @@ public sealed class FlirtScanner
     }
 
     /// <summary>
-    /// Extract up to 64 bytes from the section buffer at the given RVA.
+    /// Extract up to 32 + 255 bytes (leading pattern + max .pat CRC length) from the section
+    /// buffer at the given RVA.
     /// </summary>
     private static byte[]? ExtractFunctionBytes(uint funcRva,
         List<(uint rva, uint vsize, byte[]? data)> sections)
@@ -171,7 +180,7 @@ public sealed class FlirtScanner
             int available = sectData.Length - offset;
             if (available < 4) return null;
 
-            int len = Math.Min(available, 64);
+            int len = Math.Min(available, 32 + 0xFF);
             var bytes = new byte[len];
             Array.Copy(sectData, offset, bytes, 0, len);
             return bytes;
@@ -262,7 +271,7 @@ public sealed class FlirtScanner
         if (headers[0] != 'M' || headers[1] != 'Z') return 0;
 
         uint peOffset = BitConverter.ToUInt32(headers, 0x3C);
-        if (peOffset + 0x18 > headers.Length) return 0;
+        if (peOffset > (uint)headers.Length - 0x1A) return 0;
 
         ushort magic = BitConverter.ToUInt16(headers, (int)peOffset + 0x18);
         if (magic == 0x20B) // PE32+

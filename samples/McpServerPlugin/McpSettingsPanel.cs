@@ -250,6 +250,9 @@ public class McpSettingsPanel : Grid
         }
         catch (Exception ex)
         {
+            // Release the listener of the failed instance (e.g. port busy)
+            _server?.Stop();
+            _server = null;
             SetStatus(running: false);
             AppendLog($"Failed to start: {ex.Message}");
             _api.Log.Error($"[MCP] Failed to start server: {ex.Message}");
@@ -326,8 +329,9 @@ public class McpSettingsPanel : Grid
             {
                 var json = File.ReadAllText(SettingsPath);
                 using var doc = JsonDocument.Parse(json);
-                if (doc.RootElement.TryGetProperty("port", out var p))
-                    return p.GetInt32();
+                if (doc.RootElement.TryGetProperty("port", out var p)
+                    && p.TryGetInt32(out var port) && port is >= 1024 and <= 65535)
+                    return port;
             }
         }
         catch { }

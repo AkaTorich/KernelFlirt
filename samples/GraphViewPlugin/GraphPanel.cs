@@ -32,6 +32,7 @@ public sealed class GraphPanel : Grid
     private List<GraphRenderer.CallTargetHit> _callTargets = new();
     private ulong _lastFuncAddr;
     private ulong _lastRip;
+    private int _buildGeneration;
 
     // Pan state
     private bool _isPanning;
@@ -208,12 +209,30 @@ public sealed class GraphPanel : Grid
         _statusText.Text = "Building CFG...";
         _lastFuncAddr = funcAddr;
         _lastRip = currentRip;
+        int generation = ++_buildGeneration;
 
         Task.Run(() =>
         {
-            var blocks = _builder.Build(funcAddr);
+            List<BasicBlock> blocks;
+            try
+            {
+                blocks = _builder.Build(funcAddr);
+            }
+            catch (Exception ex)
+            {
+                Dispatcher.InvokeAsync(() =>
+                {
+                    if (generation == _buildGeneration)
+                        _statusText.Text = $"Error building CFG: {ex.Message}";
+                });
+                return;
+            }
             Dispatcher.InvokeAsync(() =>
             {
+                // A newer build was started meanwhile (fast navigation) — drop stale result
+                if (generation != _buildGeneration) return;
+                try
+                {
                 _blocks = blocks;
                 if (blocks.Count == 0)
                 {
@@ -233,6 +252,11 @@ public sealed class GraphPanel : Grid
                 var sym = _api.Symbols.ResolveAddress(funcAddr);
                 var funcName = sym ?? $"0x{funcAddr:X}";
                 _statusText.Text = $"{funcName} — {blocks.Count} blocks, {totalInstrs} instructions, {totalEdges} edges";
+                }
+                catch (Exception ex)
+                {
+                    _statusText.Text = $"Error rendering CFG: {ex.Message}";
+                }
             });
         });
     }
@@ -552,18 +576,14 @@ public sealed class GraphPanel : Grid
         var miBp = new MenuItem { Header = "Toggle Breakpoint at Block Start" };
         miBp.Click += (_, _) =>
         {
-            var bps = _api.Breakpoints.GetAll();
-            var existing = bps.FirstOrDefault(bp => bp.Address == blockAddr);
-            if (existing != null)
-            {
-                _api.Breakpoints.RemoveBreakpoint(existing.Handle);
-                _statusText.Text = $"Breakpoint removed at 0x{blockAddr:X}";
-            }
-            else
-            {
-                _api.Breakpoints.SetBreakpoint(_api.TargetPid, 0, blockAddr, PluginBreakpointType.Software);
-                _statusText.Text = $"Breakpoint set at 0x{blockAddr:X}";
-            }
+            // ToggleBreakpoint goes through the UI: the breakpoint list, disasm markers and
+            // driver stay in sync. Raw Set/RemoveBreakpoint bypass the UI list, so GetAll()
+            // never saw the BP set here and every toggle added another driver BP.
+            bool existed = _api.Breakpoints.GetAll().Any(bp => bp.Address == blockAddr);
+            _api.Breakpoints.ToggleBreakpoint(blockAddr, PluginBreakpointType.Software);
+            _statusText.Text = existed
+                ? $"Breakpoint removed at 0x{blockAddr:X}"
+                : $"Breakpoint set at 0x{blockAddr:X}";
         };
         menu.Items.Add(miBp);
 

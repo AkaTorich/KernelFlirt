@@ -32,6 +32,7 @@ public class SymbolService : IDisposable
     private readonly List<(ulong Address, uint Size, string Name)> _functionTable = new();
 
     private readonly object _lock = new();
+    private readonly object _cacheLock = new(); // guards _symbolCache only
     private IntPtr _hProcess;
     private bool _initialized;
     private string _symbolPath = @"srv*C:\Symbols*https://msdl.microsoft.com/download/symbols";
@@ -164,11 +165,14 @@ public class SymbolService : IDisposable
 
                 // Invalidate cached symbol lookups for addresses in this module's range
                 // so they get re-resolved with the newly loaded PDB
-                var staleKeys = _symbolCache.Keys
-                    .Where(a => a >= baseAddress && a < baseAddress + size)
-                    .ToList();
-                foreach (var key in staleKeys)
-                    _symbolCache.Remove(key);
+                lock (_cacheLock)
+                {
+                    var staleKeys = _symbolCache.Keys
+                        .Where(a => a >= baseAddress && a < baseAddress + size)
+                        .ToList();
+                    foreach (var key in staleKeys)
+                        _symbolCache.Remove(key);
+                }
 
                 return true;
             }
@@ -374,8 +378,15 @@ public class SymbolService : IDisposable
     /// </summary>
     public string? ResolveAddress(uint pid, ulong address, List<ModuleInfo> modules)
     {
-        if (_symbolCache.TryGetValue(address, out var cached))
-            return cached;
+        // Вызывается из фоновых задач параллельно с LoadModule/RegisterFunction,
+        // которые меняют _symbolCache; Dictionary без блокировки при одновременной
+        // записи портится (исключения, зацикливание). Кэш охраняет отдельный
+        // _cacheLock, чтобы попадание в кэш не ждало долгий LoadModule под _lock.
+        lock (_cacheLock)
+        {
+            if (_symbolCache.TryGetValue(address, out var cached))
+                return cached;
+        }
 
         string? result = null;
         bool isRealSymbol = false;
@@ -402,7 +413,7 @@ public class SymbolService : IDisposable
 
         // Only cache real symbol resolutions, not module+offset fallbacks
         if (result != null && isRealSymbol)
-            _symbolCache[address] = result;
+            lock (_cacheLock) { _symbolCache[address] = result; }
 
         return result;
     }
@@ -1116,7 +1127,10 @@ public class SymbolService : IDisposable
         }
     }
 
-    public void ClearCache() => _symbolCache.Clear();
+    public void ClearCache()
+    {
+        lock (_cacheLock) { _symbolCache.Clear(); }
+    }
 
     /// <summary>
     /// Register a user-defined function name. Takes priority over PDB/SymFromAddr.
@@ -1125,6 +1139,10 @@ public class SymbolService : IDisposable
     {
         lock (_lock)
         {
+            // Диапазон, который функция занимала/займёт: size == 0 в разрешении
+            // имён трактуется как 0x1000 (ResolveViaDbgHelp), значит и кэш надо
+            // чистить на ту же длину — иначе внутри функции остаются старые имена.
+            uint oldSize = _userFunctions.TryGetValue(address, out var old) ? old.Size : 0;
             if (string.IsNullOrEmpty(name))
             {
                 _userFunctions.Remove(address);
@@ -1134,11 +1152,11 @@ public class SymbolService : IDisposable
                 _userFunctions[address] = (name, size);
             }
             // Invalidate cache for this address range
-            _symbolCache.Remove(address);
-            if (size > 0)
+            uint span = Math.Max(size > 0 ? size : 0x1000u, oldSize > 0 ? oldSize : 0x1000u);
+            lock (_cacheLock)
             {
                 var staleKeys = _symbolCache.Keys
-                    .Where(a => a > address && a < address + size)
+                    .Where(a => a >= address && a - address < span)
                     .ToList();
                 foreach (var key in staleKeys)
                     _symbolCache.Remove(key);
@@ -1163,13 +1181,18 @@ public class SymbolService : IDisposable
     {
         lock (_lock)
         {
-            _symbolCache.Clear();
+            lock (_cacheLock) { _symbolCache.Clear(); }
             if (_initialized)
             {
                 foreach (var baseAddr in _loadedModules)
                     DbgHelpNative.SymUnloadModule64(_hProcess, baseAddr);
                 _loadedModules.Clear();
             }
+            // Таблица функций и пути PDB относятся к выгруженным модулям; без
+            // очистки запасной поиск (ResolveViaFunctionTable) выдавал имена
+            // из прежнего процесса для совпавших адресов нового.
+            _functionTable.Clear();
+            _pdbPaths.Clear();
         }
     }
 
@@ -1183,7 +1206,7 @@ public class SymbolService : IDisposable
                 DbgHelpNative.SymCleanup(_hProcess);
                 _initialized = false;
             }
-            _symbolCache.Clear();
+            lock (_cacheLock) { _symbolCache.Clear(); }
         }
     }
 }

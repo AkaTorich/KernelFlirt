@@ -50,11 +50,11 @@ public sealed class RebuilderPanel : Grid
         _iatSizeBox   = MakeField(fieldsPanel, "IAT Size:", 80);
 
         var autoIatBtn = MakeButton("Auto IAT");
-        autoIatBtn.Click += OnAutoIat;
+        autoIatBtn.Click += (s, e) => Safe(() => OnAutoIat(s, e));
         fieldsPanel.Children.Add(autoIatBtn);
 
         var getRipBtn = MakeButton("RIP → OEP");
-        getRipBtn.Click += OnGetRip;
+        getRipBtn.Click += (s, e) => Safe(() => OnGetRip(s, e));
         fieldsPanel.Children.Add(getRipBtn);
 
         SetRow(fieldsPanel, 0);
@@ -64,21 +64,21 @@ public sealed class RebuilderPanel : Grid
         var buttonsPanel = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
 
         var autoBtn = MakeButton("Auto Rebuild");
-        autoBtn.Click += OnAutoRebuild;
+        autoBtn.Click += (s, e) => Safe(() => OnAutoRebuild(s, e));
         buttonsPanel.Children.Add(autoBtn);
 
         buttonsPanel.Children.Add(new Separator { Width = 10, Visibility = System.Windows.Visibility.Hidden });
 
         var scanBtn = MakeButton("Scan IAT");
-        scanBtn.Click += OnScanIat;
+        scanBtn.Click += (s, e) => Safe(() => OnScanIat(s, e));
         buttonsPanel.Children.Add(scanBtn);
 
         var dumpBtn = MakeButton("Dump PE");
-        dumpBtn.Click += OnDumpPe;
+        dumpBtn.Click += (s, e) => Safe(() => OnDumpPe(s, e));
         buttonsPanel.Children.Add(dumpBtn);
 
         var dumpFixBtn = MakeButton("Dump + Fix Imports");
-        dumpFixBtn.Click += OnDumpAndFix;
+        dumpFixBtn.Click += (s, e) => Safe(() => OnDumpAndFix(s, e));
         buttonsPanel.Children.Add(dumpFixBtn);
 
         var clearBtn = MakeButton("Clear");
@@ -194,6 +194,20 @@ public sealed class RebuilderPanel : Grid
 
     private void SetStatus(string text) => _statusText.Text = text;
 
+    /// <summary>
+    /// Run a button handler with exception guard: a bad PE header, unreadable memory
+    /// or a file write error must not escape into the host's dispatcher.
+    /// </summary>
+    private void Safe(Action action)
+    {
+        try { action(); }
+        catch (Exception ex)
+        {
+            Log($"ERROR: {ex.Message}");
+            SetStatus("Error — see log.");
+        }
+    }
+
     private ulong ParseHex(TextBox box)
     {
         string text = box.Text.Trim();
@@ -204,12 +218,12 @@ public sealed class RebuilderPanel : Grid
 
     private void EnsureResolver()
     {
-        if (_resolver == null)
-        {
-            _resolver = new ExportResolver(_api);
-            _resolver.Initialize();
-            Log($"ExportResolver initialized — {_resolver.Modules.Count} modules loaded");
-        }
+        // Re-read the module list every time: the target may have been restarted /
+        // re-attached (new PID, new bases) or loaded more DLLs since the last scan.
+        // A new instance also re-reads Is32Bit and drops the per-module export caches.
+        _resolver = new ExportResolver(_api);
+        _resolver.Initialize();
+        Log($"ExportResolver initialized — {_resolver.Modules.Count} modules loaded");
     }
 
     // ── Event handlers ────────────────────────────────────────────────────
@@ -459,7 +473,7 @@ public sealed class RebuilderPanel : Grid
         if (iatBase == 0 || iatSize == 0) { Log("Set IAT Base and Size first"); return; }
 
         EnsureResolver();
-        _reconstructor ??= new ImportReconstructor(_api, _resolver!);
+        _reconstructor = new ImportReconstructor(_api, _resolver!);
         _reconstructor.IatBase = iatBase;
         _reconstructor.IatSize = iatSize;
 

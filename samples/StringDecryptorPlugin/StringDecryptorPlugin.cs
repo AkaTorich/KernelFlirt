@@ -372,7 +372,7 @@ public class DecryptorPanel : ScrollViewer
 
         _retBpHandle = _api.Breakpoints.SetBreakpoint(_api.TargetPid, 0, _savedRetAddr, PluginBreakpointType.Software);
 
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
         return true;
     }
 
@@ -416,11 +416,15 @@ public class DecryptorPanel : ScrollViewer
                 break;
         }
 
+        // WoW64: registers come back as 64-bit values — keep only the 32-bit pointer
+        if (_api.Is32Bit) strPtr &= 0xFFFFFFFF;
+
         if (strPtr == 0)
         {
             _api.Log.Warning($"[StrDecrypt] Return #{_counter}: NULL pointer, skipping");
-            if (_cachedAutoRun)
-                _api.Continue();
+            if (!_cachedAutoRun)
+                return false; // let the UI break here (suppressing without Continue would hang)
+            // resumed by host after filter returns true
             return true;
         }
 
@@ -456,9 +460,10 @@ public class DecryptorPanel : ScrollViewer
 
         _api.Log.Info($"[StrDecrypt] #{_counter}: \"{decoded}\" @ 0x{strPtr:X} (caller: {callerSym})");
 
-        if (_cachedAutoRun)
-            _api.Continue();
+        if (!_cachedAutoRun)
+            return false; // let the UI break at the return address so the user sees the stop
 
+        // resumed by host after filter returns true
         return true;
     }
 

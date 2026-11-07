@@ -5,6 +5,23 @@ using KernelFlirt.UI.Models;
 
 namespace KernelFlirt.UI.Services;
 
+/// <summary>
+/// Плагины вызывают API из своих потоков (фильтр событий, Task.Run), а коллекции
+/// модулей/точек останова — ObservableCollection, которые UI-поток меняет
+/// (ReplaceAll при обновлении). Перебор из чужого потока во время изменения
+/// бросает InvalidOperationException, поэтому копию снимаем в UI-потоке.
+/// </summary>
+internal static class UiThread
+{
+    public static List<T> Snapshot<T>(Func<IEnumerable<T>> source)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.CheckAccess())
+            return source().ToList();
+        return dispatcher.Invoke(() => source().ToList());
+    }
+}
+
 public class DebuggerApiAdapter : IDebuggerApi
 {
     private readonly Func<bool> _getIsConnected;
@@ -198,7 +215,7 @@ public class BreakpointApiAdapter : IBreakpointApi
     }
 
     public IReadOnlyList<PluginBreakpoint> GetAll() =>
-        _getBreakpoints().Select(b => new PluginBreakpoint
+        UiThread.Snapshot<Breakpoint>(_getBreakpoints).Select(b => new PluginBreakpoint
         {
             Handle = b.Handle,
             Address = b.Address,
@@ -228,13 +245,13 @@ public class SymbolApiAdapter : ISymbolApi
     }
 
     public string? ResolveAddress(ulong address) =>
-        _symbols.ResolveAddress(_getTargetPid(), address, _getModules().ToList());
+        _symbols.ResolveAddress(_getTargetPid(), address, UiThread.Snapshot<ModuleInfo>(_getModules));
 
     public ulong ResolveNameToAddress(string name) =>
         _symbols.ResolveNameToAddress(name);
 
     public IReadOnlyList<PluginModuleInfo> GetModules() =>
-        _getModules().Select(m => new PluginModuleInfo
+        UiThread.Snapshot<ModuleInfo>(_getModules).Select(m => new PluginModuleInfo
         {
             BaseAddress = m.BaseAddress,
             Size = m.Size,
@@ -242,7 +259,7 @@ public class SymbolApiAdapter : ISymbolApi
         }).ToList();
 
     public IReadOnlyList<PluginKernelModuleInfo> GetKernelModules() =>
-        _getKernelModules().Select(m => new PluginKernelModuleInfo
+        UiThread.Snapshot<KernelModuleInfo>(_getKernelModules).Select(m => new PluginKernelModuleInfo
         {
             BaseAddress = m.BaseAddress,
             Size = m.Size,

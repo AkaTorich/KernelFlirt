@@ -1,5 +1,82 @@
 # Changelog
 
+## v2.4.1 — 2026-11-07
+
+Bug-fix release: a full review of every component. No new features, no protocol changes —
+the UI, console, relay and driver from this release work together exactly as in v2.4.0.
+
+### Driver (`KernelFlirt.sys`)
+
+- **Hang on driver load/unload and on `DbgPrint` while the hook is installed.** The inline hook replaces
+  `KdpStub`, which used to swallow kernel debug-service traps (`int 2D`: print, load/unload symbols,
+  command string). They were reported as a kernel breakpoint and the thread waited forever for the UI —
+  e.g. `sc stop <any driver>` never returned. They are now skipped exactly like `KdpStub` does.
+- **BSOD fixes**
+  - `MmUnlockPages` on an MDL that was never locked (exception inside `MmProbeAndLockPages`).
+  - `KTRAP_FRAME` of a terminating thread (kernel stack already gone) read/written by HW breakpoints.
+  - Forged `PEB->Ldr` lists with kernel pointers dereferenced by module enumeration; a forged
+    WoW64 loader ring could also spin the relay thread forever (now bounded).
+  - Breakpoint in code running above `DISPATCH_LEVEL`: spin-lock acquire/IRP completion/MDL calls at
+    that IRQL. Such hits are now stepped over transparently.
+  - `NtQuerySystemInformation` hook copied up to 28 prologue bytes into a 14-byte buffer; a too-short
+    decoded prologue was patched anyway; SIB `disp32`, `66 81` and `Jcc rel32` were mis-decoded.
+  - `WRITE_REGISTERS` / `WRITE_RIP` could switch a user frame to `CS=0x10` (user code in ring 0) or a
+    null `SS`; RFLAGS now only accepts user-modifiable bits.
+  - Breakpoints are removed on driver unload (a leftover kernel `INT3` was fatal).
+- **Breakpoints**
+  - A second software breakpoint on the same address recorded `0xCC` as the original byte; removing
+    one breakpoint no longer clears another one at the same address.
+  - Slot is reserved before patching — a full table no longer leaves an untracked `INT3`/`DR7`/guard page.
+  - Execute HW breakpoints: length forced to 1 byte and `RF` set on resume (it re-triggered forever).
+  - Memory breakpoints add `PAGE_GUARD` to the page's own protection instead of forcing RWX/RW.
+  - RIP/RSP changed while stopped (`WRITE_RIP`, `NewRip`) were lost on software breakpoints, so
+    AntiDebug "skip call" hooks did not work.
+- **Other**: device is accessible to elevated callers only (it exposed kernel read/write to every
+  user); kernel handle for memory-breakpoint process handles; page protection restored after a failed
+  write; address-range checks for `PROTECT_MEMORY`; cancel race on the pending `WAIT_DEBUG_EVENT` IRP;
+  debug flags re-asserted without `DbgPrint`.
+
+### Relay and loader
+
+- Debugging a service left its `ImagePath` pointing at the `EB FE`-patched copy; deferred restore race.
+- Command-channel context lived on the stack of a finished thread; TCP keep-alive; debug socket shut
+  down on session end; overflow in `WRITE_FILE` length check; quoted/unquoted `ImagePath` parsing and
+  environment variables; Unicode (Cyrillic) paths in `LOAD_DRIVER` and in `KfLoader`.
+- `KfLoader`: existing service is re-pointed to the new driver copy; waits for `STOPPED` before deleting.
+
+### UI
+
+- Responses got shifted after a timeout (late reply consumed by the next request) — both channels are
+  now dropped and the UI shows "Connection lost". Local mode uses a separate handle for debug events.
+- Step Over/Out, Run to Cursor and plugin Continue/Step on threads parked by `SuspendThread`;
+  Step Out from the middle of a function; WoW64 run/step over own breakpoints, Pause and Detach.
+- 32-bit targets: first argument, call stack, SEH chain, thunks, `[expr]` in the command console.
+- Assembler: `db`, `ret imm16`, `mov r64, imm64`, `[index*scale+disp]`.
+- Cancel in input dialogs acted as OK; plugins never received `OnDebugEvent`; one failing plugin
+  stopped event delivery to the others; thread-safety of the symbol cache and plugin API collections.
+
+### Console (`KfConsole`)
+
+- Conditional breakpoints never worked (`rcx!=0` was lexed as a symbol); comparisons and `&&`/`||` added.
+- `g`/`p`/`o` from a software breakpoint re-executed the same `INT3`.
+- Module/process entries were read with a 4-byte shift (struct packing).
+- WoW64 stepping over `call`/`jmp`/`ret`, `p` on `ret`, `bc <n>` parsed as hex, huge `d`/`u` counts.
+
+### Plugins
+
+- Filters called `Continue()` on top of the host's own continue (double resume) — removed everywhere.
+- x86 targets supported in ApiMonitor, NetworkMonitor, Themida, VulnHunter, StringDecryptor, AntiDebug.
+- MCP server rejects cross-origin browser requests (any web page could drive the debugger).
+- PeRebuilder IAT/ILT alignment and section header overwrite; GraphView fall-through edges and
+  direct-`jmp` blocks; FLIRT CRC16 and `.pat` length parsing; MemoryScanner hang on "Full memory".
+
+### Tools and tests
+
+- `GeneratePatFiles`: symbol offset inside the section, fix-up sizes, standard `.pat` line format.
+- New `tests/KfTestDriver` — a minimal driver that sums 1..1000 once per second, a safe target for
+  kernel breakpoints. `Scripts/install_test_driver.ps1` installs it on the VM.
+- New GitHub Actions workflow `build.yml`: builds everything on push, publishes a release on `v*` tags.
+
 ## v2.4.0 — 2026-05-28
 
 ### New Plugin: Converter

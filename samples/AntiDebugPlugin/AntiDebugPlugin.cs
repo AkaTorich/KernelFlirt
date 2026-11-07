@@ -53,6 +53,12 @@ public class AntiDebugPlugin : IKernelFlirtPlugin
 
     public void Shutdown()
     {
+        if (_api != null)
+        {
+            _api.OnConnected -= OnConnected;
+            _api.OnBreakStateEntered -= OnBreakState;
+        }
+        _panel?.Detach();
         _api?.Log.Info("Anti-Anti-Debug plugin unloaded");
     }
 }
@@ -177,8 +183,8 @@ public class AntiDebugPanel : ScrollViewer
     private const int HEAP_FLAGS         = 0x70;
     private const int HEAP_FORCE_FLAGS   = 0x74;
     // RTL_USER_PROCESS_PARAMETERS offsets (x64)
-    private const int PROCPARAMS_WINDOW_FLAGS = 0x08 + 0xA0; // StartupInfo.dwFlags at offset within STARTUPINFO
-    private const int PROCPARAMS_SHOWWINDOW = 0x08 + 0xA4;   // StartupInfo.wShowWindow
+    private const int PROCPARAMS_WINDOW_FLAGS = 0xA4; // WindowFlags (STARTUPINFO.dwFlags); 0xA0 = FillAttribute
+    private const int PROCPARAMS_SHOWWINDOW = 0xA8;   // ShowWindowFlags (STARTUPINFO.wShowWindow)
     // x86 PEB offsets
     private const int PEB32_BEING_DEBUGGED = 0x02;
     private const int PEB32_NT_GLOBAL_FLAG = 0x68;
@@ -374,6 +380,13 @@ public class AntiDebugPanel : ScrollViewer
         api.OnDebugEventFilter += OnDebugEventFilter;
     }
 
+    /// <summary>Unsubscribe from SDK events (called on plugin shutdown).</summary>
+    public void Detach()
+    {
+        _api.OnBeforeRun -= OnBeforeRun;
+        _api.OnDebugEventFilter -= OnDebugEventFilter;
+    }
+
     // ════════════════════════════════════════════════════════════════════
     //  Auto-OEP: event handlers
     // ════════════════════════════════════════════════════════════════════
@@ -498,7 +511,7 @@ public class AntiDebugPanel : ScrollViewer
         {
 
             uint pid = evt.ProcessId;
-            bool foundOep = ScanForUnpackedPe(pid);
+            bool foundOep = ScanForUnpackedPe(pid, evt.ThreadId);
 
             if (foundOep && _discoveredOep != 0)
             {
@@ -564,7 +577,7 @@ public class AntiDebugPanel : ScrollViewer
     /// Called from the debug event filter when VirtualProtect/VirtualAlloc BP hits.
     /// Uses RSP to find return addresses pointing into the unpacked PE.
     /// </summary>
-    private bool ScanForUnpackedPe(uint pid)
+    private bool ScanForUnpackedPe(uint pid, uint eventTid)
     {
         // Re-enumerate modules to get current state (may have loaded more DLLs by now)
         var currentModules = _api.Symbols.GetModules();
@@ -576,22 +589,23 @@ public class AntiDebugPanel : ScrollViewer
         // Also add packed image
         moduleRanges.Add((_packedImageBase, _packedImageBase + 0x1000000));
 
-        // Read RSP and scan stack for return addresses
-        uint tid = _api.SelectedThreadId;
+        // Read RSP of the thread that hit the BP and scan its stack for return addresses
+        uint tid = eventTid != 0 ? eventTid : _api.SelectedThreadId;
         var regs = _api.Memory.ReadRegisters(pid, tid);
         ulong rsp = regs?.FirstOrDefault(r => r.Name == "RSP" || r.Name == "rsp")?.Value ?? 0;
         ulong rip = regs?.FirstOrDefault(r => r.Name == "RIP" || r.Name == "rip")?.Value ?? 0;
 
-        // Collect candidate addresses from stack
+        // Collect candidate addresses from stack (pointer size: 4 for x86/WoW64, 8 for x64)
+        int ptrSize = _api.Is32Bit ? 4 : 8;
         var candidates = new List<ulong>();
         if (rsp != 0)
         {
             var stackData = _api.Memory.ReadMemory(pid, rsp, 4096);
             if (stackData != null)
             {
-                for (int i = 0; i + 8 <= stackData.Length; i += 8)
+                for (int i = 0; i + ptrSize <= stackData.Length; i += ptrSize)
                 {
-                    ulong val = BitConverter.ToUInt64(stackData, i);
+                    ulong val = ptrSize == 8 ? BitConverter.ToUInt64(stackData, i) : BitConverter.ToUInt32(stackData, i);
                     if (val > 0x10000 && val < 0x7FFFFFFFFFFF)
                         candidates.Add(val);
                 }
@@ -1090,13 +1104,19 @@ public class AntiDebugPanel : ScrollViewer
         // Fix SizeOfImage
         Array.Copy(BitConverter.GetBytes(totalSize), 0, image, optOff + 56, 4);
 
+        // PE32 (0x10B) vs PE32+ (0x20B): ImageBase and data directories live at different offsets
+        bool isPe32Plus = BitConverter.ToUInt16(image, optOff) == 0x20B;
+
         // Fix ImageBase to actual load address
-        Array.Copy(BitConverter.GetBytes(peBase), 0, image, optOff + 24, 8);
+        if (isPe32Plus)
+            Array.Copy(BitConverter.GetBytes(peBase), 0, image, optOff + 24, 8);
+        else
+            Array.Copy(BitConverter.GetBytes((uint)peBase), 0, image, optOff + 28, 4);
 
         // Zero ALL data directories — memory dump has invalid absolute pointers,
         // resolved IAT, garbage certificate, etc. Clearing everything lets the PE load clean.
-        uint numRva = BitConverter.ToUInt32(image, optOff + 108);
-        int ddOff = optOff + 112;
+        uint numRva = BitConverter.ToUInt32(image, optOff + (isPe32Plus ? 108 : 92));
+        int ddOff = optOff + (isPe32Plus ? 112 : 96);
         for (int dir = 0; dir < (int)numRva && dir < 16; dir++)
         {
             Array.Copy(BitConverter.GetBytes(0u), 0, image, ddOff + dir * 8, 4);
@@ -1625,7 +1645,8 @@ public class AntiDebugPanel : ScrollViewer
                 // Anti-debug kill: MOV [low_addr], X — writing to very low address to crash
                 // C7 04 25 XX 00 00 00 = MOV dword ptr [XX], imm32
                 // C6 04 25 XX 00 00 00 = MOV byte ptr [XX], imm8
-                if ((code[i] == 0xC7 || code[i] == 0xC6) && code[i + 1] == 0x04 && code[i + 2] == 0x25 &&
+                if (i + 6 < code.Length &&
+                    (code[i] == 0xC7 || code[i] == 0xC6) && code[i + 1] == 0x04 && code[i + 2] == 0x25 &&
                     code[i + 4] == 0x00 && code[i + 5] == 0x00 && code[i + 6] == 0x00 &&
                     code[i + 3] <= 0x10)
                 {
@@ -1729,9 +1750,10 @@ public class AntiDebugPanel : ScrollViewer
                                 var stackData = _api.Memory.ReadMemory(pid, rsp, 2048);
                                 if (stackData != null)
                                 {
-                                    for (int si = 0; si + 8 <= stackData.Length; si += 8)
+                                    int ptrSize = _api.Is32Bit ? 4 : 8;
+                                    for (int si = 0; si + ptrSize <= stackData.Length; si += ptrSize)
                                     {
-                                        ulong val = BitConverter.ToUInt64(stackData, si);
+                                        ulong val = ptrSize == 8 ? BitConverter.ToUInt64(stackData, si) : BitConverter.ToUInt32(stackData, si);
                                         if (val > 0x10000 && val < 0x7FFFFFFFFFFF)
                                             candidates.Add(val);
                                     }
@@ -2131,11 +2153,11 @@ public class AntiDebugPanel : ScrollViewer
                 ulong ppAddr = BitConverter.ToUInt64(ppData);
                 if (ppAddr != 0)
                 {
-                    // RTL_USER_PROCESS_PARAMETERS: StartupInfo.dwFlags at offset 0xA0, wShowWindow at 0xA4
+                    // RTL_USER_PROCESS_PARAMETERS (x64): WindowFlags (dwFlags) at 0xA4, ShowWindowFlags at 0xA8
                     // These fields leak debugger presence when STARTF_USESHOWWINDOW is set
-                    if (_api.Memory.WriteMemory(pid, ppAddr + 0xA0, BitConverter.GetBytes(0u)))
+                    if (_api.Memory.WriteMemory(pid, ppAddr + PROCPARAMS_WINDOW_FLAGS, BitConverter.GetBytes(0u)))
                         count++;
-                    if (_api.Memory.WriteMemory(pid, ppAddr + 0xA4, BitConverter.GetBytes((ushort)0)))
+                    if (_api.Memory.WriteMemory(pid, ppAddr + PROCPARAMS_SHOWWINDOW, BitConverter.GetBytes(0u)))
                         count++;
                     _api.Log.Info("  StartupInfo.dwFlags/wShowWindow zeroed");
                 }
@@ -2234,7 +2256,8 @@ public class AntiDebugPanel : ScrollViewer
                 bool hasDr = false;
                 foreach (var r in regs)
                 {
-                    if ((r.Name == "Dr0" || r.Name == "Dr1" || r.Name == "Dr2" || r.Name == "Dr3") && r.Value != 0)
+                    if ((r.Name.Equals("DR0", StringComparison.OrdinalIgnoreCase) || r.Name.Equals("DR1", StringComparison.OrdinalIgnoreCase) ||
+                         r.Name.Equals("DR2", StringComparison.OrdinalIgnoreCase) || r.Name.Equals("DR3", StringComparison.OrdinalIgnoreCase)) && r.Value != 0)
                     {
                         hasDr = true;
                         break;
@@ -2427,7 +2450,7 @@ public class AntiDebugPanel : ScrollViewer
                 }
             }
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     private void HandleNtQueryObjectReturn(uint pid, uint tid)
@@ -2443,7 +2466,7 @@ public class AntiDebugPanel : ScrollViewer
             // Since we don't save it across the call, we'll use a simpler approach:
             // Just decrement the count and zero the DebugObject name.
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── NtCreateThreadEx hook ──
@@ -2467,7 +2490,7 @@ public class AntiDebugPanel : ScrollViewer
                 }
             }
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── FindWindow hooks ──
@@ -2508,7 +2531,7 @@ public class AntiDebugPanel : ScrollViewer
                 }
             }
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // FindWindowExA(hWndParent, hWndChildAfter, lpszClass, lpszWindow)
@@ -2546,7 +2569,7 @@ public class AntiDebugPanel : ScrollViewer
                 }
             }
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     private bool IsDebuggerWindowClass(string className)
@@ -2580,7 +2603,7 @@ public class AntiDebugPanel : ScrollViewer
             // Actually simpler: just let it run and set a return hook to zero RAX.
             // For now, the RIP skip alone prevents the actual API call.
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── NtGetContextThread hook ──
@@ -2601,39 +2624,41 @@ public class AntiDebugPanel : ScrollViewer
                     BpHandle = h.Value,
                     Handler = (p, t) =>
                     {
-                        // CONTEXT offsets for x64: DR0=0x350, DR1=0x358, DR2=0x360, DR3=0x368, DR6=0x370, DR7=0x378
+                        // CONTEXT offsets for x64: DR0=0x48, DR1=0x50, DR2=0x58, DR3=0x60, DR6=0x68, DR7=0x70
                         var zero8 = BitConverter.GetBytes(0UL);
-                        _api.Memory.WriteMemory(p, ctxPtr + 0x350, zero8); // DR0
-                        _api.Memory.WriteMemory(p, ctxPtr + 0x358, zero8); // DR1
-                        _api.Memory.WriteMemory(p, ctxPtr + 0x360, zero8); // DR2
-                        _api.Memory.WriteMemory(p, ctxPtr + 0x368, zero8); // DR3
-                        _api.Memory.WriteMemory(p, ctxPtr + 0x370, zero8); // DR6
-                        _api.Memory.WriteMemory(p, ctxPtr + 0x378, zero8); // DR7
-                        _api.Continue();
+                        _api.Memory.WriteMemory(p, ctxPtr + 0x48, zero8); // DR0
+                        _api.Memory.WriteMemory(p, ctxPtr + 0x50, zero8); // DR1
+                        _api.Memory.WriteMemory(p, ctxPtr + 0x58, zero8); // DR2
+                        _api.Memory.WriteMemory(p, ctxPtr + 0x60, zero8); // DR3
+                        _api.Memory.WriteMemory(p, ctxPtr + 0x68, zero8); // DR6
+                        _api.Memory.WriteMemory(p, ctxPtr + 0x70, zero8); // DR7
+                        // resumed by host after filter returns true (Continue() here = double resume)
                     }
                 };
             }
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── NtSetContextThread hook ──
-    // Before NtSetContextThread executes, zero DR0-DR3/DR6/DR7 in the input CONTEXT
-    // to prevent the target from clearing our hardware breakpoints
+    // Before NtSetContextThread executes, strip CONTEXT_DEBUG_REGISTERS from the input
+    // CONTEXT.ContextFlags so the target cannot clear our hardware breakpoints
+    // (zeroing DR0-DR7 in the input would itself clear them).
     private void HandleNtSetContextThread(uint pid, uint tid, ulong addr)
     {
         ulong rdx = ReadRegister(pid, tid, "RDX"); // CONTEXT*
         if (rdx != 0)
         {
-            var zero8 = BitConverter.GetBytes(0UL);
-            _api.Memory.WriteMemory(pid, rdx + 0x350, zero8); // DR0
-            _api.Memory.WriteMemory(pid, rdx + 0x358, zero8); // DR1
-            _api.Memory.WriteMemory(pid, rdx + 0x360, zero8); // DR2
-            _api.Memory.WriteMemory(pid, rdx + 0x368, zero8); // DR3
-            _api.Memory.WriteMemory(pid, rdx + 0x370, zero8); // DR6
-            _api.Memory.WriteMemory(pid, rdx + 0x378, zero8); // DR7
+            // x64 CONTEXT.ContextFlags at offset 0x30; CONTEXT_DEBUG_REGISTERS = CONTEXT_AMD64 | 0x10
+            var cf = _api.Memory.ReadMemory(pid, rdx + 0x30, 4);
+            if (cf != null && cf.Length >= 4)
+            {
+                uint flags = BitConverter.ToUInt32(cf, 0);
+                if ((flags & 0x10) != 0)
+                    _api.Memory.WriteMemory(pid, rdx + 0x30, BitConverter.GetBytes(flags & ~0x10u));
+            }
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── NtQuerySystemInformation hook ──
@@ -2665,13 +2690,13 @@ public class AntiDebugPanel : ScrollViewer
                                 //   offset 1: BOOLEAN DebuggerNotPresent → TRUE  (1)
                                 _api.Memory.WriteMemory(p, bufPtr, [0x00, 0x01]);
                             }
-                            _api.Continue();
+                            // resumed by host after filter returns true (Continue() here = double resume)
                         }
                     };
                 }
             }
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── NtQuerySystemInformation inline hook (ScyllaHide-style) ──
@@ -2784,7 +2809,7 @@ public class AntiDebugPanel : ScrollViewer
         // Also handle == actual process handle (but -1 is most common for self-read)
         if (rcx != unchecked((ulong)(long)-1) && rcx != 0)
         {
-            _api.Continue();
+            // resumed by host after filter returns true (Continue() here = double resume)
             return;
         }
 
@@ -2794,7 +2819,7 @@ public class AntiDebugPanel : ScrollViewer
 
         if (baseAddress == 0 || buffer == 0 || size == 0 || size > 0x1000000)
         {
-            _api.Continue();
+            // resumed by host after filter returns true (Continue() here = double resume)
             return;
         }
 
@@ -2812,7 +2837,7 @@ public class AntiDebugPanel : ScrollViewer
 
         if (swBps.Count == 0)
         {
-            _api.Continue();
+            // resumed by host after filter returns true (Continue() here = double resume)
             return;
         }
 
@@ -2847,12 +2872,12 @@ public class AntiDebugPanel : ScrollViewer
                                 }
                             }
                         }
-                        _api.Continue();
+                        // resumed by host after filter returns true (Continue() here = double resume)
                     }
                 };
             }
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── GetTickCount / GetTickCount64 hooks ──
@@ -2870,7 +2895,7 @@ public class AntiDebugPanel : ScrollViewer
             // RAX would normally be set by the function — since we skip it,
             // the previous RAX value remains. The caller checks delta, not absolute.
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     private void HandleGetTickCount64(uint pid, uint tid, ulong addr)
@@ -2905,12 +2930,12 @@ public class AntiDebugPanel : ScrollViewer
                             _savedQpcValue += 1000; // small consistent increment
                             _api.Memory.WriteMemory(p, counterPtr, BitConverter.GetBytes(_savedQpcValue));
                         }
-                        _api.Continue();
+                        // resumed by host after filter returns true (Continue() here = double resume)
                     }
                 };
             }
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── OutputDebugStringA hook ──
@@ -2925,7 +2950,7 @@ public class AntiDebugPanel : ScrollViewer
         {
             _api.Memory.WriteRipAndRsp(tid, retAddr, rsp + 8);
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── BlockInput hook ──
@@ -2938,7 +2963,7 @@ public class AntiDebugPanel : ScrollViewer
         {
             _api.Memory.WriteRipAndRsp(tid, retAddr, rsp + 8);
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     // ── NtYieldExecution hook ──
@@ -2956,7 +2981,7 @@ public class AntiDebugPanel : ScrollViewer
             // The function normally sets RAX — by skipping, whatever was in RAX stays.
             // This is imperfect but avoids the STATUS_SUCCESS (0) that reveals the debugger.
         }
-        _api.Continue();
+        // resumed by host after filter returns true (Continue() here = double resume)
     }
 
     /// <summary>Remove SeDebugPrivilege from the target process token.</summary>

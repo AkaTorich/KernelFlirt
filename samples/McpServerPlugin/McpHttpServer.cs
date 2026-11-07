@@ -24,6 +24,7 @@ public class McpHttpServer
     private readonly HttpListener _listener;
     private readonly McpDebuggerTools _tools;
     private readonly ConcurrentDictionary<string, SseSession> _sessions = new();
+    private readonly int _port;
     private volatile bool _running;
     private Thread? _thread;
 
@@ -32,8 +33,10 @@ public class McpHttpServer
 
     public McpHttpServer(IDebuggerApi api, int port = 13371)
     {
+        _port = port;
         _tools = new McpDebuggerTools(api);
         _listener = new HttpListener();
+        // Loopback only: "localhost" prefix makes http.sys accept only Host: localhost.
         _listener.Prefixes.Add($"http://localhost:{port}/");
     }
 
@@ -48,7 +51,7 @@ public class McpHttpServer
     public void Stop()
     {
         _running = false;
-        try { _listener.Stop(); } catch { }
+        try { _listener.Close(); } catch { }
         foreach (var s in _sessions.Values)
             s.Dispose();
         _sessions.Clear();
@@ -70,12 +73,48 @@ public class McpHttpServer
         }
     }
 
+    /// <summary>
+    /// Browsers attach Origin to cross-site requests. Any web page could otherwise
+    /// drive the debugger (read/write target memory) through http://localhost.
+    /// Only requests without Origin (native MCP clients) or from a loopback origin pass.
+    /// </summary>
+    private static bool IsAllowedOrigin(string? origin)
+    {
+        if (string.IsNullOrEmpty(origin)) return true;
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var u)) return false;
+        return u.Host is "localhost" or "127.0.0.1" or "[::1]" or "::1";
+    }
+
     private async Task RouteRequest(HttpListenerContext ctx)
+    {
+        try
+        {
+            await RouteRequestCore(ctx);
+        }
+        catch (Exception ex)
+        {
+            OnActivity?.Invoke($"ERROR {ctx.Request.HttpMethod} {ctx.Request.Url?.AbsolutePath}: {ex.Message}");
+            try { ctx.Response.StatusCode = 500; } catch { }
+            try { ctx.Response.Close(); } catch { }
+        }
+    }
+
+    private async Task RouteRequestCore(HttpListenerContext ctx)
     {
         var req  = ctx.Request;
         var resp = ctx.Response;
 
-        resp.Headers.Add("Access-Control-Allow-Origin",  "*");
+        var origin = req.Headers["Origin"];
+        if (!IsAllowedOrigin(origin))
+        {
+            OnActivity?.Invoke($"[{req.HttpMethod}] rejected foreign Origin: {origin}");
+            resp.StatusCode = 403;
+            resp.Close();
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(origin))
+            resp.Headers.Add("Access-Control-Allow-Origin", origin);
         resp.Headers.Add("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         resp.Headers.Add("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
         resp.Headers.Add("Access-Control-Expose-Headers", "Mcp-Session-Id");
@@ -164,12 +203,17 @@ public class McpHttpServer
         using (var reader = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding))
             body = await reader.ReadToEndAsync();
 
+        if (!_sessions.TryGetValue(sessionId, out var session))
+        {
+            // Unknown/expired session: tell the client instead of silently dropping the request
+            ctx.Response.StatusCode = 404;
+            ctx.Response.Close();
+            return;
+        }
+
         // Acknowledge immediately — response comes via SSE
         ctx.Response.StatusCode = 202;
         ctx.Response.Close();
-
-        if (!_sessions.TryGetValue(sessionId, out var session))
-            return;
 
         _ = Task.Run(async () =>
         {
@@ -186,7 +230,7 @@ public class McpHttpServer
 
     private async Task HandleOAuthMetadata(HttpListenerContext ctx)
     {
-        var baseUrl = "http://localhost:13371";
+        var baseUrl = $"http://localhost:{_port}";
         var meta = JsonSerializer.Serialize(new
         {
             issuer = baseUrl,
@@ -205,7 +249,7 @@ public class McpHttpServer
 
     private async Task HandleProtectedResourceMetadata(HttpListenerContext ctx)
     {
-        var baseUrl = "http://localhost:13371";
+        var baseUrl = $"http://localhost:{_port}";
         var meta = JsonSerializer.Serialize(new
         {
             resource = $"{baseUrl}/mcp",
@@ -305,10 +349,25 @@ public class McpHttpServer
         // Parse to check if it's a request (has id) or notification (no id)
         JsonNode? node;
         try { node = JsonNode.Parse(body); }
-        catch { ctx.Response.StatusCode = 400; ctx.Response.Close(); return; }
+        catch { node = null; }
 
-        var method = node?["method"]?.GetValue<string>() ?? "";
-        var hasId = node?["id"] != null;
+        // Parse error (-32700) or not a single request object (-32600; batches are not supported)
+        if (node is not JsonObject)
+        {
+            var err = node is null
+                ? RespondError(null, -32700, "Parse error")
+                : RespondError(null, -32600, "Invalid Request: expected a single JSON-RPC object");
+            ctx.Response.StatusCode = 400;
+            ctx.Response.ContentType = "application/json";
+            var errBytes = Encoding.UTF8.GetBytes(err);
+            ctx.Response.ContentLength64 = errBytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(errBytes);
+            ctx.Response.Close();
+            return;
+        }
+
+        var method = GetString(node["method"]) ?? "";
+        var hasId = node["id"] != null;
 
         // Handle initialize — create session
         if (method == "initialize")
@@ -349,7 +408,7 @@ public class McpHttpServer
 
         if (method == "tools/call")
         {
-            var toolName = node?["params"]?["name"]?.GetValue<string>() ?? "?";
+            var toolName = GetString(node["params"]?["name"]) ?? "?";
             OnActivity?.Invoke($"[HTTP] tools/call → {toolName}");
         }
         else if (method == "tools/list")
@@ -360,38 +419,49 @@ public class McpHttpServer
 
     private async Task<string?> ProcessRpc(string body)
     {
-        JsonNode? req;
-        try { req = JsonNode.Parse(body); }
-        catch { return null; }
+        JsonNode? parsed;
+        try { parsed = JsonNode.Parse(body); }
+        catch { return RespondError(null, -32700, "Parse error"); }
 
-        if (req is null) return null;
+        if (parsed is not JsonObject req)
+            return RespondError(null, -32600, "Invalid Request: expected a single JSON-RPC object");
 
         var id     = req["id"];
-        var method = req["method"]?.GetValue<string>() ?? "";
+        var method = GetString(req["method"]);
         var params_ = req["params"];
 
         // Notifications have no "id" → no response
         if (id is null) return null;
 
+        if (method is null)
+            return RespondError(id, -32600, "Invalid Request: missing method");
+
         try
         {
-            object result = method switch
+            object result;
+            switch (method)
             {
-                "initialize"             => RpcInitialize(),
-                "tools/list"             => RpcToolsList(),
-                "tools/call"             => await RpcToolsCall(params_),
-                "ping"                   => new { },
-                _ => throw new InvalidOperationException($"Method not found: {method}")
-            };
+                case "initialize": result = RpcInitialize(); break;
+                case "tools/list": result = RpcToolsList(); break;
+                case "ping":       result = new { }; break;
+                case "tools/call":
+                    if (GetString(params_?["name"]) is null)
+                        return RespondError(id, -32602, "Invalid params: 'name' is required");
+                    result = await RpcToolsCall(params_);
+                    break;
+                default:
+                    OnActivity?.Invoke($"ERROR method not found: {method}");
+                    return RespondError(id, -32601, $"Method not found: {method}");
+            }
 
             if (method == "tools/call")
             {
-                var toolName = params_?["name"]?.GetValue<string>() ?? "?";
+                var toolName = GetString(params_?["name"]) ?? "?";
                 OnActivity?.Invoke($"tools/call → {toolName}");
             }
             else if (method == "initialize")
             {
-                var clientName = params_?["clientInfo"]?["name"]?.GetValue<string>() ?? "unknown";
+                var clientName = GetString(params_?["clientInfo"]?["name"]) ?? "unknown";
                 OnActivity?.Invoke($"initialize ← {clientName}");
             }
             else if (method == "tools/list")
@@ -404,8 +474,23 @@ public class McpHttpServer
         catch (Exception ex)
         {
             OnActivity?.Invoke($"ERROR {method}: {ex.Message}");
-            return Respond(id, error: new { code = -32601, message = ex.Message });
+            return Respond(id, error: new { code = -32603, message = ex.Message });
         }
+    }
+
+    /// <summary>String value of a JSON node, or null when absent or not a string (no exception).</summary>
+    private static string? GetString(JsonNode? n) =>
+        n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
+    private static string RespondError(JsonNode? id, int code, string message)
+    {
+        var obj = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"]      = id?.DeepClone(),
+            ["error"]   = new JsonObject { ["code"] = code, ["message"] = message }
+        };
+        return obj.ToJsonString();
     }
 
     // ── RPC handlers ─────────────────────────────────────────────────────────
@@ -474,8 +559,13 @@ internal sealed class SseSession : IDisposable
     public ChannelWriter<string> Writer => _ch.Writer;
     public CancellationToken     Token  => _cts.Token;
 
+    private int _disposed;
+
+    // Called twice: by McpHttpServer.Stop() and by "using" in HandleSse.
+    // A second Cancel() on a disposed CTS would throw ObjectDisposedException.
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _cts.Cancel();
         _ch.Writer.TryComplete();
         _cts.Dispose();

@@ -40,6 +40,7 @@ public class ApiMonitorPlugin : IKernelFlirtPlugin
 
     public void Shutdown()
     {
+        if (_api != null) _api.OnDebugEventFilter -= OnDebugEventFilter;
         _panel?.StopMonitoring();
         _api?.Log.Info("API Monitor plugin unloaded");
     }
@@ -308,6 +309,9 @@ public class ApiMonitorPanel : DockPanel
     private readonly Dictionary<ulong, (ApiDef Def, ApiCallEntry Entry, uint BpHandle)> _returnHooks = new();
     // BP handles for cleanup
     private readonly List<uint> _entryBpHandles = new();
+    // Hook tables are touched by the UI thread (Start/Stop) and by the debug
+    // listener thread (filter) — guard them.
+    private readonly object _hookLock = new();
 
     // Category checkboxes
     private readonly Dictionary<ApiCategory, CheckBox> _categoryChecks = new();
@@ -448,13 +452,16 @@ public class ApiMonitorPanel : DockPanel
                 addr = _api.Symbols.ResolveNameToAddress($"{apiDef.Module}.dll!{apiDef.Function}");
             if (addr == 0) continue;
 
-            if (_entryHooks.ContainsKey(addr)) continue;
+            lock (_hookLock)
+            {
+                if (_entryHooks.ContainsKey(addr)) continue;
 
-            var h = _api.Breakpoints.SetBreakpoint(pid, 0, addr, PluginBreakpointType.Software);
-            if (!h.HasValue) continue;
+                var h = _api.Breakpoints.SetBreakpoint(pid, 0, addr, PluginBreakpointType.Software);
+                if (!h.HasValue) continue;
 
-            _entryHooks[addr] = apiDef;
-            _entryBpHandles.Add(h.Value);
+                _entryHooks[addr] = apiDef;
+                _entryBpHandles.Add(h.Value);
+            }
             installed++;
         }
 
@@ -469,16 +476,19 @@ public class ApiMonitorPanel : DockPanel
     {
         if (!IsMonitoring) return;
 
-        foreach (var h in _entryBpHandles)
-            _api.Breakpoints.RemoveBreakpoint(h);
-        _entryBpHandles.Clear();
-        _entryHooks.Clear();
-
-        foreach (var ret in _returnHooks.Values)
-            _api.Breakpoints.RemoveBreakpoint(ret.BpHandle);
-        _returnHooks.Clear();
-
         IsMonitoring = false;
+        lock (_hookLock)
+        {
+            foreach (var h in _entryBpHandles)
+                _api.Breakpoints.RemoveBreakpoint(h);
+            _entryBpHandles.Clear();
+            _entryHooks.Clear();
+
+            foreach (var ret in _returnHooks.Values)
+                _api.Breakpoints.RemoveBreakpoint(ret.BpHandle);
+            _returnHooks.Clear();
+        }
+
         _btnStart.IsEnabled = true;
         _btnStop.IsEnabled = false;
         _statusText.Text = "Stopped";
@@ -491,18 +501,37 @@ public class ApiMonitorPanel : DockPanel
 
     public bool HandleDebugEvent(PluginDebugEvent evt)
     {
-        // Entry hook hit
-        if (_entryHooks.TryGetValue(evt.Address, out var apiDef))
+        // NB: the host resumes the target itself when the filter returns true;
+        // calling _api.Continue() here would resume twice and restart the listener.
+        ApiDef? apiDef;
+        (ApiDef Def, ApiCallEntry Entry, uint BpHandle) retInfo = default;
+        bool isEntry, isReturn;
+        lock (_hookLock)
         {
-            HandleApiEntry(evt, apiDef);
-            return true;
+            isEntry = _entryHooks.TryGetValue(evt.Address, out apiDef);
+            isReturn = !isEntry && _returnHooks.Remove(evt.Address, out retInfo);
         }
 
-        // Return hook hit
-        if (_returnHooks.TryGetValue(evt.Address, out var retInfo))
+        try
         {
-            HandleApiReturn(evt, retInfo.Def, retInfo.Entry, retInfo.BpHandle);
-            return true;
+            // Entry hook hit
+            if (isEntry && apiDef != null)
+            {
+                HandleApiEntry(evt, apiDef);
+                return true;
+            }
+
+            // Return hook hit
+            if (isReturn)
+            {
+                HandleApiReturn(evt, retInfo.Def, retInfo.Entry, retInfo.BpHandle);
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _api.Log.Warning($"[ApiMon] Hook handler error: {ex.Message}");
+            return true; // our breakpoint — still let the host step past it
         }
 
         return false;
@@ -512,26 +541,37 @@ public class ApiMonitorPanel : DockPanel
     {
         uint pid = evt.ProcessId;
         uint tid = evt.ThreadId;
+        bool is32 = _api.Is32Bit;
+        ulong ptrMask = is32 ? 0xFFFFFFFFUL : ulong.MaxValue;
+        uint ptrSize = is32 ? 4u : 8u;
 
-        // Read registers for arguments
+        // Read registers for arguments (SDK always reports x64 register names)
         var regs = _api.Memory.ReadRegisters(pid, tid);
-        ulong rcx = GetReg(regs, "RCX");
-        ulong rdx = GetReg(regs, "RDX");
-        ulong r8 = GetReg(regs, "R8");
-        ulong r9 = GetReg(regs, "R9");
-        ulong rsp = GetReg(regs, "RSP");
+        ulong rsp = GetReg(regs, "RSP") & ptrMask;
 
         ulong[] argValues = new ulong[Math.Max(apiDef.Params.Length, 4)];
-        if (argValues.Length > 0) argValues[0] = rcx;
-        if (argValues.Length > 1) argValues[1] = rdx;
-        if (argValues.Length > 2) argValues[2] = r8;
-        if (argValues.Length > 3) argValues[3] = r9;
-
-        // Stack args (5th+)
-        for (int i = 4; i < apiDef.Params.Length && rsp != 0; i++)
+        if (is32)
         {
-            var data = _api.Memory.ReadMemory(pid, rsp + (uint)(0x28 + (i - 4) * 8), 8);
-            if (data != null) argValues[i] = BitConverter.ToUInt64(data);
+            // x86 stdcall/cdecl: all arguments on the stack, [ESP] = return address
+            for (int i = 0; i < apiDef.Params.Length && rsp != 0; i++)
+            {
+                var data = _api.Memory.ReadMemory(pid, rsp + 4 + (uint)(i * 4), 4);
+                if (data != null && data.Length >= 4) argValues[i] = BitConverter.ToUInt32(data, 0);
+            }
+        }
+        else
+        {
+            argValues[0] = GetReg(regs, "RCX");
+            argValues[1] = GetReg(regs, "RDX");
+            argValues[2] = GetReg(regs, "R8");
+            argValues[3] = GetReg(regs, "R9");
+
+            // Stack args (5th+)
+            for (int i = 4; i < apiDef.Params.Length && rsp != 0; i++)
+            {
+                var data = _api.Memory.ReadMemory(pid, rsp + (uint)(0x28 + (i - 4) * 8), 8);
+                if (data != null && data.Length >= 8) argValues[i] = BitConverter.ToUInt64(data, 0);
+            }
         }
 
         // Format arguments
@@ -560,27 +600,29 @@ public class ApiMonitorPanel : DockPanel
         // Set return hook to capture return value
         if (apiDef.ReturnType != ParamType.Void && rsp != 0)
         {
-            var retAddrData = _api.Memory.ReadMemory(pid, rsp, 8);
-            if (retAddrData != null)
+            var retAddrData = _api.Memory.ReadMemory(pid, rsp, ptrSize);
+            if (retAddrData != null && retAddrData.Length >= ptrSize)
             {
-                ulong retAddr = BitConverter.ToUInt64(retAddrData);
-                if (retAddr != 0 && !_returnHooks.ContainsKey(retAddr))
+                ulong retAddr = is32 ? BitConverter.ToUInt32(retAddrData, 0) : BitConverter.ToUInt64(retAddrData, 0);
+                lock (_hookLock)
                 {
-                    var h = _api.Breakpoints.SetBreakpoint(pid, 0, retAddr, PluginBreakpointType.Software);
-                    if (h.HasValue)
-                        _returnHooks[retAddr] = (apiDef, entry, h.Value);
+                    if (IsMonitoring && retAddr != 0 && !_returnHooks.ContainsKey(retAddr))
+                    {
+                        var h = _api.Breakpoints.SetBreakpoint(pid, 0, retAddr, PluginBreakpointType.Software);
+                        if (h.HasValue)
+                            _returnHooks[retAddr] = (apiDef, entry, h.Value);
+                    }
                 }
             }
         }
-
-        _api.Continue();
     }
 
     private void HandleApiReturn(PluginDebugEvent evt, ApiDef apiDef, ApiCallEntry entry, uint bpHandle)
     {
-        // Read RAX
+        // Read RAX (EAX for x86 — SDK reports x64 names, keep the low 32 bits)
         var regs = _api.Memory.ReadRegisters(evt.ProcessId, evt.ThreadId);
         ulong rax = GetReg(regs, "RAX");
+        if (_api.Is32Bit) rax &= 0xFFFFFFFF;
 
         string retStr = FormatValue(evt.ProcessId, apiDef.ReturnType, rax);
 
@@ -590,11 +632,8 @@ public class ApiMonitorPanel : DockPanel
             entry.NotifyReturnChanged();
         });
 
-        // Remove one-shot return BP
+        // Remove one-shot return BP (already removed from _returnHooks by the caller)
         _api.Breakpoints.RemoveBreakpoint(bpHandle);
-        _returnHooks.Remove(evt.Address);
-
-        _api.Continue();
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -645,7 +684,9 @@ public class ApiMonitorPanel : DockPanel
                 return $"0x{value:X}";
 
             case ParamType.Handle:
-                return value == 0 ? "NULL" : value == unchecked((ulong)-1) ? "INVALID" : $"0x{value:X}";
+                return value == 0 ? "NULL"
+                    : value == unchecked((ulong)-1) || (_api.Is32Bit && value == 0xFFFFFFFF) ? "INVALID"
+                    : $"0x{value:X}";
 
             case ParamType.Bool:
                 return value == 0 ? "FALSE" : "TRUE";
@@ -657,7 +698,7 @@ public class ApiMonitorPanel : DockPanel
                 return $"0x{value:X}";
 
             case ParamType.Int:
-                return ((long)value).ToString();
+                return _api.Is32Bit ? ((int)(uint)value).ToString() : ((long)value).ToString();
 
             case ParamType.Void:
                 return "";
@@ -691,6 +732,8 @@ public class ApiMonitorPanel : DockPanel
 
         if (dlg.ShowDialog() != true) return;
 
+        try
+        {
         using var writer = new StreamWriter(dlg.FileName, false, Encoding.UTF8);
         writer.WriteLine("Index,Time,TID,Module,Function,Arguments,Return");
         foreach (var e in _entries)
@@ -704,6 +747,11 @@ public class ApiMonitorPanel : DockPanel
             writer.WriteLine(CsvEscape(e.ReturnValue));
         }
         _api.Log.Info($"[ApiMon] Exported {_entries.Count} entries to {dlg.FileName}");
+        }
+        catch (Exception ex)
+        {
+            _api.Log.Error($"[ApiMon] Export failed: {ex.Message}");
+        }
     }
 
     private static string CsvEscape(string s)

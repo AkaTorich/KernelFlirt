@@ -1,0 +1,112 @@
+name: Build
+
+# Сборка всего KernelFlirt: драйвер (тестовая подпись), ретранслятор, загрузчик,
+# окно с плагинами, консоль и тестовый драйвер. На каждый пуш — архив в Artifacts.
+# На метку v* — ещё и релиз с текстом раздела этой версии из CHANGELOG.md
+# (если релиз с такой меткой уже есть, он не трогается).
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['docs/**', 'mkdocs.yml', '**/*.md']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Find WDK
+        run: |
+          $inc = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          $ver = Get-ChildItem $inc -Directory |
+                 Where-Object { Test-Path (Join-Path $_.FullName 'km\ntddk.h') } |
+                 Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $ver) { throw 'WDK (km headers) not found on the runner' }
+          Write-Host "WDK $($ver.Name)"
+          "WDK_VERSION=$($ver.Name)" >> $env:GITHUB_ENV
+
+      - name: Build native (driver, relay, loader, test driver)
+        run: |
+          $root = $env:GITHUB_WORKSPACE.Replace('\', '/') + '/'
+          $projects = 'src\driver\driver.vcxproj', 'src\relay\relay.vcxproj',
+                      'src\loader\loader.vcxproj', 'tests\KfTestDriver\KfTestDriver.vcxproj'
+          foreach ($p in $projects) {
+            msbuild $p /p:Configuration=Release /p:Platform=x64 /p:WdkVersion=$env:WDK_VERSION "/p:SolutionDir=$root" /v:minimal /nologo
+            if ($LASTEXITCODE -ne 0) { throw "$p failed" }
+          }
+          $map = @{
+            'bin\Driver'     = 'build\driver\Release\KernelFlirt.sys'
+            'bin\Relay'      = 'build\relay\Release\KfRelay.exe'
+            'bin\Loader'     = 'build\loader\Release\KfLoader.exe'
+            'bin\TestDriver' = 'build\testdriver\KfTestDriver.sys', 'build\testdriver\KfTestDriver.pdb',
+                               'Scripts\install_test_driver.ps1'
+          }
+          foreach ($dir in $map.Keys) {
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Copy-Item $map[$dir] $dir -Force
+          }
+
+      # build.ps1 -UIOnly: окно, плагины, темы, RetDec. Раннер работает от администратора,
+      # поэтому build.ps1 заодно подписывает bin\Driver\KernelFlirt.sys тестовым сертификатом.
+      - name: Build UI and plugins (+ test-sign driver)
+        run: ./build.ps1 -UIOnly
+
+      - name: Build console
+        run: |
+          dotnet publish src\cli\KfConsole.csproj -c Release -o bin\Console --nologo -v minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Console build failed' }
+          Copy-Item KD\*.dll bin\Console -Force
+
+      - name: Test-sign test driver, export certificate
+        run: |
+          $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq 'CN=KernelFlirt Test' } | Select-Object -First 1
+          if (-not $cert) { throw 'Test certificate was not created by build.ps1' }
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+                      Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          & $signtool sign /sm /s My /sha1 $cert.Thumbprint /fd SHA256 bin\TestDriver\KfTestDriver.sys
+          if ($LASTEXITCODE -ne 0) { throw 'Signing KfTestDriver.sys failed' }
+          if ((Get-AuthenticodeSignature bin\Driver\KernelFlirt.sys).SignerCertificate -eq $null) { throw 'KernelFlirt.sys is not signed' }
+          Export-Certificate -Cert $cert -FilePath bin\Driver\KernelFlirt_test.cer | Out-Null
+
+      - name: Package
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          Get-ChildItem bin -Recurse -Filter *.pdb | Where-Object { $_.DirectoryName -notlike '*TestDriver' } | Remove-Item
+          $zip = "KernelFlirt-$ver.zip"
+          Compress-Archive -Path bin\Console, bin\Driver, bin\Loader, bin\Relay, bin\UI, bin\TestDriver -DestinationPath $zip
+          "ZIP=$zip" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP }}
+          path: ${{ env.ZIP }}
+
+      - name: Release (tags only)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { Write-Host "Release $tag already exists - not touching it"; exit 0 }
+          $text = Get-Content CHANGELOG.md -Raw
+          $m = [regex]::Match($text, "(?ms)^## $([regex]::Escape($tag))\b.*?(?=^## v|\z)")
+          $notes = if ($m.Success) { $m.Value.Trim() } else { "KernelFlirt $tag" }
+          Set-Content notes.md $notes -Encoding utf8
+          gh release create $tag $env:ZIP --title "KernelFlirt $tag" --notes-file notes.md

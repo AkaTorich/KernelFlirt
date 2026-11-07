@@ -49,7 +49,7 @@ public class RuntimeMonitor
             var h = _api.Breakpoints.SetBreakpoint(pid, 0, addr, PluginBreakpointType.Software);
             if (!h.HasValue) continue;
 
-            _hooks[addr] = sink;
+            lock (_hooks) _hooks[addr] = sink;
             _hookedAddresses.Add(addr);
             _bpHandles.Add(h.Value);
             installed++;
@@ -68,7 +68,7 @@ public class RuntimeMonitor
             _api.Breakpoints.RemoveBreakpoint(h);
 
         _bpHandles.Clear();
-        _hooks.Clear();
+        lock (_hooks) _hooks.Clear();
         _hookedAddresses.Clear();
         _cachedModules = [];
         IsMonitoring = false;
@@ -79,13 +79,25 @@ public class RuntimeMonitor
     /// </summary>
     public bool HandleDebugEvent(PluginDebugEvent evt)
     {
-        if (!_hooks.TryGetValue(evt.Address, out var sink))
-            return false;
+        // Called on the debug-listener thread while Start/Stop run on the UI thread.
+        SinkDef? sink;
+        lock (_hooks)
+        {
+            if (!_hooks.TryGetValue(evt.Address, out sink))
+                return false;
+        }
 
-        var hit = AnalyzeHit(evt, sink);
-        OnHit?.Invoke(hit);
+        try
+        {
+            var hit = AnalyzeHit(evt, sink);
+            OnHit?.Invoke(hit);
+        }
+        catch { /* analysis is best-effort — the target must be resumed anyway */ }
 
-        _api.Continue();
+        // The host resumes the target itself when a filter returns true (ContinueMode).
+        // Calling _api.Continue() here as well restarted the debug listener from the UI
+        // thread and sent a second continue — racing with the next debug event.
+        evt.ContinueMode = 1; // StepPast — step over our INT3 and run
         return true;
     }
 
@@ -104,6 +116,17 @@ public class RuntimeMonitor
         ulong rsp = GetReg(regs, "RSP");
 
         ulong[] args = [rcx, rdx, r8, r9];
+        if (_api.Is32Bit && rsp != 0)
+        {
+            // x86 cdecl/stdcall: no register args. At the function entry
+            // [ESP] = return address, [ESP+4..] = arg0, arg1, ... (4 bytes each).
+            // (Register names from the API are always the 64-bit ones; RSP holds ESP.)
+            var stack = _api.Memory.ReadMemory(pid, rsp + 4, 16);
+            args = new ulong[4];
+            if (stack != null)
+                for (int i = 0; i < 4 && (i + 1) * 4 <= stack.Length; i++)
+                    args[i] = BitConverter.ToUInt32(stack, i * 4);
+        }
 
         ulong destAddr = sink.DestParam >= 0 && sink.DestParam < 4 ? args[sink.DestParam] : 0;
         ulong srcAddr  = sink.SrcParam >= 0  && sink.SrcParam < 4  ? args[sink.SrcParam]  : 0;
@@ -138,7 +161,7 @@ public class RuntimeMonitor
 
         return new RuntimeHit
         {
-            Index = ++_hitIndex,
+            Index = Interlocked.Increment(ref _hitIndex),
             Time = DateTime.Now.ToString("HH:mm:ss.fff"),
             ThreadId = tid,
             Function = sink.Function,
@@ -196,14 +219,15 @@ public class RuntimeMonitor
         var sb = new StringBuilder();
         var modules = _cachedModules;
 
-        // Read up to 6 return address candidates from the stack
+        // Read up to 6 return address candidates from the stack (slot = pointer size)
+        int ptrSize = _api.Is32Bit ? 4 : 8;
         for (int i = 0; i < 6; i++)
         {
-            ulong stackAddr = rsp + (ulong)(i * 8);
-            var data = _api.Memory.ReadMemory(pid, stackAddr, 8);
-            if (data == null) break;
+            ulong stackAddr = rsp + (ulong)(i * ptrSize);
+            var data = _api.Memory.ReadMemory(pid, stackAddr, (uint)ptrSize);
+            if (data == null || data.Length < ptrSize) break;
 
-            ulong candidate = BitConverter.ToUInt64(data, 0);
+            ulong candidate = ptrSize == 8 ? BitConverter.ToUInt64(data, 0) : BitConverter.ToUInt32(data, 0);
             if (candidate == 0) continue;
 
             // Check if candidate falls within any loaded module's code

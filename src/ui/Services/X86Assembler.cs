@@ -16,8 +16,11 @@ public static class X86Assembler
         if (string.IsNullOrEmpty(text))
             return (null, "Empty input");
 
-        // Try hex bytes first: "90 90 90" or "B8 01 00 00 00"
-        if (TryParseHexBytes(text, out var hexBytes))
+        // Try hex bytes first: "90 90 90" or "B8 01 00 00 00".
+        // "db 90" — директива, а не байты: "db" сам похож на байт 0xDB.
+        bool isDb = text.StartsWith("db ", StringComparison.OrdinalIgnoreCase)
+                 || text.StartsWith("db\t", StringComparison.OrdinalIgnoreCase);
+        if (!isDb && TryParseHexBytes(text, out var hexBytes))
             return (hexBytes, null);
 
         // Try Iced assembler
@@ -77,7 +80,8 @@ public static class X86Assembler
             {
                 // --- No operands ---
                 case "nop": asm.nop(); return true;
-                case "ret": asm.ret(); return true;
+                // "ret 8" — C2 imm16; раньше операнд молча отбрасывался и кодировался C3
+                case "ret" when operands.Length == 0: asm.ret(); return true;
                 case "int3": asm.int3(); return true;
                 case "hlt": asm.hlt(); return true;
                 case "leave": asm.leave(); return true;
@@ -120,9 +124,14 @@ public static class X86Assembler
                 case "scasq": asm.scasq(); return true;
 
                 // --- ret imm16 ---
+                case "ret":
                 case "retn":
-                    if (operands.Length > 0 && TryParseImm(operands[0], out long retImm))
-                    { asm.ret((ushort)retImm); return true; }
+                    if (operands.Length > 0)
+                    {
+                        if (TryParseImm(operands[0], out long retImm) && retImm >= 0 && retImm <= 0xFFFF)
+                        { asm.ret((ushort)retImm); return true; }
+                        error = $"Bad ret operand: {operands[0]}"; return false;
+                    }
                     asm.ret(); return true;
 
                 // --- int N ---
@@ -342,6 +351,12 @@ public static class X86Assembler
 
             return ApplySize(mem, sizeHint);
         }
+        // Index without base: [rcx*8+0x1000] — раньше индекс молча терялся
+        // и кодировалось просто [0x1000].
+        if (idxR64 != null)
+            return ApplySize(__[idxR64.Value * scale + disp], sizeHint);
+        if (idxR32 != null)
+            return ApplySize(__[idxR32.Value * scale + (int)disp], sizeHint);
         // Absolute address: [0x401000]
         if (disp != 0)
             return ApplySize(__[disp], sizeHint);
@@ -542,7 +557,19 @@ public static class X86Assembler
             if (R64(dst) is { } d64)
             {
                 if (R64(src) is { } s64) { TwoR64R64(asm, mn, d64, s64); return true; }
-                if (srcIsImm) { TwoR64Imm(asm, mn, d64, (int)srcImm); return true; }
+                if (srcIsImm)
+                {
+                    // Непосредственное значение вне int32 нельзя кодировать imm32 со
+                    // знаковым расширением: "mov rax, 0x7FF612340000" давало
+                    // "mov rax, 0x12340000", а 0x80000000 — 0xFFFFFFFF80000000.
+                    if (srcImm < int.MinValue || srcImm > int.MaxValue)
+                    {
+                        if (mn != "mov") { error = $"Immediate out of imm32 range for {mn}: {src}"; return false; }
+                        asm.mov(d64, srcImm); // MOV r64, imm64
+                        return true;
+                    }
+                    TwoR64Imm(asm, mn, d64, (int)srcImm); return true;
+                }
                 if (IsMem(src)) { TwoR64Mem(asm, mn, d64, BuildMem(src, is32Bit, 8)); return true; }
             }
             // dst = r32

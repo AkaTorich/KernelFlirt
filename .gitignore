@@ -55,6 +55,8 @@ kf_settings.txt
 !KD/**
 !Scripts/
 !Scripts/**
+# Готовые драйверы рядом со скриптами — сборка, не исходник
+Scripts/*.sys
 !samples/
 
 # Visual Studio 2015/2017 cache/options directory
