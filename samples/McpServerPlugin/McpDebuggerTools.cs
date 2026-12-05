@@ -832,24 +832,10 @@ public class McpDebuggerTools
     {
         if (!_api.IsBreakState) return "Error: process must be in break state";
         var addr = ParseHex(a.GetProperty("address").GetString()!);
-        OnUi(() => _api.UI.DecompileFunction(addr));
-
-        var last = OnUi(() => _api.UI.GetDecompiledCode());
-        // Bounded wait: if RetDec fails or yields the same text as before (same function
-        // decompiled again) the old loop never ended and hung the MCP request forever.
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        string code = last;
-        while (sw.ElapsedMilliseconds < 60_000)
-        {
-            Thread.Sleep(200);
-            code = OnUi(() => _api.UI.GetDecompiledCode());
-            if (!string.IsNullOrEmpty(code) && code != last && !code.Contains("Decompiling..."))
-                return code.Length > 3000 ? code[..3000] + "\n// ... (truncated)" : code;
-        }
-        if (!string.IsNullOrEmpty(code) && !code.Contains("Decompiling..."))
-            return (code.Length > 3000 ? code[..3000] + "\n// ... (truncated)" : code)
-                   + "\n// (decompiler output did not change within 60 s — may be the previous result)";
-        return $"Error: decompilation of 0x{addr:X} timed out after 60 s";
+        // Awaits the decompiler itself (its own time limit applies), so a repeated
+        // request for the same function returns at once instead of waiting for a change.
+        string code = _api.UI.DecompileFunctionAsync(addr).GetAwaiter().GetResult();
+        return code.Length > 3000 ? code[..3000] + "\n// ... (truncated)" : code;
     }
 
     // ── Symbols / Modules ────────────────────────────────────────────────────

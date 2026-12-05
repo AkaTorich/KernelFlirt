@@ -1303,7 +1303,14 @@
                 <DockPanel>
                     <Border DockPanel.Dock="Top" Background="{DynamicResource ToolbarBgBrush}" Padding="4,2">
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="Decompiler (RetDec)" FontWeight="SemiBold" Margin="0,0,12,0" />
+                            <TextBlock Text="Decompiler (RetDec)" FontWeight="SemiBold" Margin="0,0,12,0" VerticalAlignment="Center" />
+                            <CheckBox Content="Fast" IsChecked="{Binding DecompilerFastMode}" VerticalAlignment="Center" Margin="0,0,12,0" />
+                            <TextBlock Text="Timeout, s" VerticalAlignment="Center" Margin="0,0,4,0" />
+                            <TextBox Text="{Binding DecompilerTimeoutSeconds, UpdateSourceTrigger=LostFocus}" Width="44"
+                                     VerticalAlignment="Center" Margin="0,0,12,0" />
+                            <Button Content="Refresh" Command="{Binding RefreshDecompileCommand}" Padding="8,1" Margin="0,0,4,0" />
+                            <Button Content="Stop" Command="{Binding CancelDecompileCommand}" Padding="8,1" Margin="0,0,12,0"
+                                    Visibility="{Binding IsDecompiling, Converter={StaticResource BoolVisConv}}" />
                             <TextBlock Text="Decompiling..." Foreground="{DynamicResource CommentBrush}" VerticalAlignment="Center"
                                        Visibility="{Binding IsDecompiling, Converter={StaticResource BoolVisConv}}" />
                         </StackPanel>

@@ -436,3 +436,10 @@ samples/StringDecryptorTest/*.exe
 samples/StringDecryptorTest/*.obj
 samples/StringDecryptorTest/*.pdb
 
+# RetDec sources: keep all of them. The generic rules above (x64/, x86/, [Aa][Rr][Mm]/,
+# retdec/, [Bb]in/, ...) match its source folders (include/retdec, src/*/x86, support/ordinals/arm).
+# Its build output stays out (retdec-src/.gitignore and the rule below).
+!retdec-src/**
+retdec-src/build/
+retdec-src/install/
+

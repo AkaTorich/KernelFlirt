@@ -83,7 +83,8 @@ public class DebuggerApiAdapter : IDebuggerApi
         Func<IReadOnlyDictionary<ulong, string>> getAllAnnotations,
         Action refreshDisasm,
         Action<ulong, BreakpointType>? toggleBreakpoint = null,
-        Action<uint>? switchToThread = null)
+        Action<uint>? switchToThread = null,
+        Func<ulong, CancellationToken, Task<string>>? decompileAsync = null)
     {
         _pluginManager = pluginManager;
         _getIsConnected = getIsConnected;
@@ -97,7 +98,7 @@ public class DebuggerApiAdapter : IDebuggerApi
         Symbols = new SymbolApiAdapter(symbols, getTargetPid, getModules, getKernelModules);
         Process = new ProcessApiAdapter(driver, switchToThread);
         Log = new LogApiAdapter(log);
-        UI = new UiApiAdapter(navigateDisasm, addMenuItem, addToolPanel, addUnpackedModule, refreshModulesAndSections, addModuleSections, decompileFunction, getDecompiledCode, disasmGoBack, setAnnotation, getAnnotation, getAllAnnotations, refreshDisasm);
+        UI = new UiApiAdapter(navigateDisasm, addMenuItem, addToolPanel, addUnpackedModule, refreshModulesAndSections, addModuleSections, decompileFunction, getDecompiledCode, disasmGoBack, setAnnotation, getAnnotation, getAllAnnotations, refreshDisasm, decompileAsync);
 
         // Wire events from PluginManager — all gated by Enabled flag
         pluginManager.OnDebugEvent += evt => { if (Enabled) OnDebugEvent?.Invoke(evt); };
@@ -369,7 +370,8 @@ public class UiApiAdapter : IUiApi
         Action<ulong, string?> setAnnotation,
         Func<ulong, string?> getAnnotation,
         Func<IReadOnlyDictionary<ulong, string>> getAllAnnotations,
-        Action refreshDisasm)
+        Action refreshDisasm,
+        Func<ulong, CancellationToken, Task<string>>? decompileAsync = null)
     {
         _navigateDisasm = navigateDisasm;
         _addMenuItem = addMenuItem;
@@ -384,6 +386,18 @@ public class UiApiAdapter : IUiApi
         _getAnnotation = getAnnotation;
         _getAllAnnotations = getAllAnnotations;
         _refreshDisasm = refreshDisasm;
+        _decompileAsync = decompileAsync;
+    }
+
+    private readonly Func<ulong, CancellationToken, Task<string>>? _decompileAsync;
+
+    public Task<string> DecompileFunctionAsync(ulong address, CancellationToken cancellationToken = default)
+    {
+        if (_decompileAsync == null)
+            return Task.FromResult("// Decompiler is not available");
+        // The decompile pipeline touches view-model state: start it on the UI thread.
+        return Application.Current.Dispatcher.InvokeAsync(() => _decompileAsync(address, cancellationToken))
+            .Task.Unwrap();
     }
 
     public void NavigateDisassembly(ulong address)

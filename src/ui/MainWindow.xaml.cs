@@ -103,6 +103,8 @@ public partial class MainWindow : Window
                 MainTabControl.SelectedItem = DecompilerTab;
             if (e.PropertyName == nameof(MainViewModel.DecompiledCode))
                 UpdateDecompilerText();
+            if (e.PropertyName == nameof(MainViewModel.SelectedDisasmAddress))
+                HighlightDecompilerLine(VM.SelectedDisasmAddress, scroll: false);
         };
 
         // Plugin UI integration — track which plugin is being initialized
@@ -195,11 +197,49 @@ public partial class MainWindow : Window
             if (!string.IsNullOrEmpty(VM.DecompiledCode))
                 Clipboard.SetText(VM.DecompiledCode);
         };
+        var gotoItem = new MenuItem { Header = "Go to Disassembly", InputGestureText = "Double-click" };
+        gotoItem.Click += (_, _) => GoToDisasmFromDecompiler();
+        ctx.Items.Add(gotoItem);
+        ctx.Items.Add(new Separator());
         ctx.Items.Add(copyItem);
         ctx.Items.Add(selectAllItem);
         ctx.Items.Add(new Separator());
         ctx.Items.Add(copyAllItem);
         DecompilerOutput.ContextMenu = ctx;
+
+        // Line ↔ address link with the disassembly.
+        _decompilerHighlighter = new Controls.DecompilerLineHighlighter(DecompilerOutput.TextArea.TextView, this);
+        DecompilerOutput.TextArea.TextView.BackgroundRenderers.Add(_decompilerHighlighter);
+        DecompilerOutput.MouseDoubleClick += (_, e) =>
+        {
+            if (GoToDisasmFromDecompiler()) e.Handled = true;
+        };
+    }
+
+    private Controls.DecompilerLineHighlighter? _decompilerHighlighter;
+
+    /// <summary>Jump to the address of the caret line (or the nearest line above with one).</summary>
+    private bool GoToDisasmFromDecompiler()
+    {
+        var addrs = VM.DecompiledLineAddresses;
+        int line = DecompilerOutput.TextArea.Caret.Line;
+        for (int l = Math.Min(line, addrs.Length - 1); l >= 1; l--)
+        {
+            if (addrs[l] == 0) continue;
+            _decompilerHighlighter?.SetLine(l);
+            VM.NavigateDisasmTo(addrs[l]);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Highlight the pseudocode line that belongs to a disassembly address.</summary>
+    private void HighlightDecompilerLine(ulong address, bool scroll)
+    {
+        if (_decompilerHighlighter == null) return;
+        int line = address == 0 ? 0 : KernelFlirt.UI.Services.Decompiler.DecompiledText.LineForAddress(VM.DecompiledLineAddresses, address);
+        _decompilerHighlighter.SetLine(line);
+        if (scroll && line > 0) DecompilerOutput.ScrollToLine(line);
     }
 
     private void ApplyDecompilerHighlighting()
@@ -547,6 +587,9 @@ public partial class MainWindow : Window
     private void UpdateDecompilerText()
     {
         DecompilerOutput.Text = VM.DecompiledCode ?? "";
+        if (!string.IsNullOrEmpty(VM.DecompiledCode))
+            MainTabControl.SelectedItem = DecompilerTab;  // also for results served from cache
+        HighlightDecompilerLine(VM.SelectedDisasmAddress, scroll: true);
     }
 
     private void ApplyPersistedLayout()

@@ -36,6 +36,14 @@ public interface IUiApi
     string GetDecompiledCode();
 
     /// <summary>
+    /// Decompile the function at the given address and return its C pseudocode
+    /// once RetDec has finished (or an error text starting with "// "). Safe to
+    /// call from any thread; does not depend on what the Decompiler tab shows.
+    /// </summary>
+    Task<string> DecompileFunctionAsync(ulong address, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Host does not support awaited decompilation");
+
+    /// <summary>
     /// Go back to previous disassembly location (undo NavigateDisassembly).
     /// </summary>
     void DisasmGoBack();

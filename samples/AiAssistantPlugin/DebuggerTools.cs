@@ -885,28 +885,9 @@ public class DebuggerTools
         if (!_api.IsBreakState) return "Error: Process must be in break state";
 
         var addr = ParseAddress(args.GetProperty("address").GetString()!);
-        _api.UI.DecompileFunction(addr);
-
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        string lastCode = _api.UI.GetDecompiledCode();
-
-        while (sw.ElapsedMilliseconds < 30000)
-        {
-            Thread.Sleep(200);
-            var code = _api.UI.GetDecompiledCode();
-            if (!string.IsNullOrEmpty(code) && code != lastCode && !code.Contains("Decompiling..."))
-            {
-                if (code.Length > 3000)
-                    code = code[..3000] + "\n// ... (truncated)";
-                return code;
-            }
-        }
-
-        var finalCode = _api.UI.GetDecompiledCode();
-        if (!string.IsNullOrEmpty(finalCode) && !finalCode.Contains("Decompiling..."))
-            return finalCode.Length > 3000 ? finalCode[..3000] + "\n// ... (truncated)" : finalCode;
-
-        return "Decompilation timed out. RetDec may not be installed.";
+        // Awaits the decompiler itself (its own time limit applies).
+        string code = _api.UI.DecompileFunctionAsync(addr).GetAwaiter().GetResult();
+        return code.Length > 3000 ? code[..3000] + "\n// ... (truncated)" : code;
     }
 
     // ── Symbols / Modules ────────────────────────────────────────────────────

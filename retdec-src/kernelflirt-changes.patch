@@ -1,0 +1,4318 @@
+diff --git a/build-windows.cmd b/build-windows.cmd
+new file mode 100644
+index 0000000..4aa7f7d
+--- /dev/null
++++ b/build-windows.cmd
+@@ -0,0 +1,37 @@
++@echo off
++rem Builds retdec-decompiler.exe for KernelFlirt with Visual Studio 2026 (x64, Release,
++rem static CRT, no OpenSSL) and copies it to ..\retdec-bin\bin.
++rem Usage: build-windows.cmd [jobs]   (default: 4 parallel jobs)
++setlocal
++cd /d "%~dp0"
++
++set JOBS=%1
++if "%JOBS%"=="" set JOBS=4
++
++set "VSDIR=C:\Program Files\Microsoft Visual Studio\18\Insiders"
++set "CMAKE=%VSDIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
++rem Dependencies (LLVM, YARA, ...) still declare cmake_minimum_required < 3.5.
++set CMAKE_POLICY_VERSION_MINIMUM=3.5
++rem MSBuild inside external projects: limit parallel compilers too.
++set CL=/MP%JOBS%
++
++if not exist build mkdir build
++cd build
++
++"%CMAKE%" .. -G "Visual Studio 18 2026" -A x64 ^
++  -DCMAKE_GENERATOR_INSTANCE="%VSDIR:\=/%" ^
++  -DCMAKE_INSTALL_PREFIX="%~dp0install" ^
++  -DRETDEC_ENABLE_RETDEC_DECOMPILER=ON ^
++  -DRETDEC_MSVC_STATIC_RUNTIME=ON ^
++  -DRETDEC_COMPILE_YARA=OFF ^
++  -DRETDEC_TESTS=OFF ^
++  -DRETDEC_DOC=OFF
++if errorlevel 1 exit /b 1
++
++"%CMAKE%" --build . --config Release --target retdec-decompiler -- /m:%JOBS% /v:minimal
++if errorlevel 1 exit /b 1
++
++for /r src\retdec-decompiler %%f in (retdec-decompiler.exe) do (
++  if exist "%%f" copy /y "%%f" "%~dp0..\retdec-bin\bin\retdec-decompiler.exe" >nul && echo Copied %%f
++)
++endlocal
+diff --git a/cmake/options.cmake b/cmake/options.cmake
+index bb3d4fc..f0d78a5 100644
+--- a/cmake/options.cmake
++++ b/cmake/options.cmake
+@@ -95,7 +95,7 @@ foreach(t ${RETDEC_ENABLE})
+ 	set_if_equal(${t} "pdbparser" RETDEC_ENABLE_PDBPARSER)
+ 	set_if_equal(${t} "pelib" RETDEC_ENABLE_PELIB)
+ 	set_if_equal(${t} "retdec" RETDEC_ENABLE_RETDEC)
+-	set_if_equal(${t} "retde-decompiler" RETDEC_ENABLE_RETDEC_DECOMPILER)
++	set_if_equal(${t} "retdec-decompiler" RETDEC_ENABLE_RETDEC_DECOMPILER)
+ 	set_if_equal(${t} "retdectool" RETDEC_ENABLE_RETDECTOOL)
+ 	set_if_equal(${t} "rtti-finder" RETDEC_ENABLE_RTTI_FINDER)
+ 	set_if_equal(${t} "serdes" RETDEC_ENABLE_SERDES)
+@@ -220,8 +220,10 @@ endif()
+ set_if_at_least_one_set(RETDEC_ENABLE_STACOFINTOOL
+ 		RETDEC_ENABLE_ALL)
+ 
++# retdec-decompiler links unpackertool, ar-extractor and macho-extractor.
+ set_if_at_least_one_set(RETDEC_ENABLE_UNPACKERTOOL
+-		RETDEC_ENABLE_ALL)
++		RETDEC_ENABLE_ALL
++		RETDEC_ENABLE_RETDEC_DECOMPILER)
+ 
+ # Libraries - order matters.
+ set_if_at_least_one_set(RETDEC_ENABLE_RETDEC
+@@ -231,12 +233,14 @@ set_if_at_least_one_set(RETDEC_ENABLE_RETDEC
+ 
+ set_if_at_least_one_set(RETDEC_ENABLE_MACHO_EXTRACTOR
+ 		RETDEC_ENABLE_ALL
+-		RETDEC_ENABLE_MACHO_EXTRACTORTOOL)
++		RETDEC_ENABLE_MACHO_EXTRACTORTOOL
++		RETDEC_ENABLE_RETDEC_DECOMPILER)
+ 
+ set_if_at_least_one_set(RETDEC_ENABLE_AR_EXTRACTOR
+ 		RETDEC_ENABLE_ALL
+ 		RETDEC_ENABLE_AR_EXTRACTORTOOL
+-		RETDEC_ENABLE_FILEINFO)
++		RETDEC_ENABLE_FILEINFO
++		RETDEC_ENABLE_RETDEC_DECOMPILER)
+ 
+ set_if_at_least_one_set(RETDEC_ENABLE_BIN2LLVMIR
+ 		RETDEC_ENABLE_ALL
+diff --git a/deps/authenticode-parser/CMakeLists.txt b/deps/authenticode-parser/CMakeLists.txt
+index d9b98aa..8ea28f4 100644
+--- a/deps/authenticode-parser/CMakeLists.txt
++++ b/deps/authenticode-parser/CMakeLists.txt
+@@ -1,5 +1,10 @@
+ 
+-find_package(OpenSSL 1.1.1 REQUIRED)
++find_package(OpenSSL 1.1.1)
++if(NOT OPENSSL_FOUND)
++	# fileformat builds without Authenticode parsing in this case.
++	message(STATUS "authenticode-parser: OpenSSL not found, skipped")
++	return()
++endif()
+ 
+ add_library(authenticode STATIC
+ 	src/authenticode.c
+diff --git a/include/retdec/bin2llvmir/optimizations/decoder/decoder.h b/include/retdec/bin2llvmir/optimizations/decoder/decoder.h
+index 4c1b366..27462e9 100644
+--- a/include/retdec/bin2llvmir/optimizations/decoder/decoder.h
++++ b/include/retdec/bin2llvmir/optimizations/decoder/decoder.h
+@@ -305,6 +305,29 @@ class Decoder : public llvm::ModulePass
+ 		RangesToDecode _ranges;
+ 		JumpTargets _jumpTargets;
+ 
++		/// Selective decode-only mode: ranges the user selected, what is known
++		/// about function boundaries (exact extents from the x64 exception
++		/// table and debug info, starts from exports/symbols). Direct callees
++		/// of the selected code are decoded too (see addSelectedCallee()),
++		/// so that their parameters are known when calls are analyzed.
++		common::AddressRangeContainer _selectedDecodeRanges;
++		std::map<common::Address, common::Address> _knownFncExtents;
++		std::set<common::Address> _knownFncStarts;
++		void initKnownFunctionBounds();
++		bool addFunctionToDecode(common::Address start);
++		void addSelectedCallee(
++				common::Address callerFnc,
++				common::Address callee,
++				bool tailJump);
++		std::map<common::Address, unsigned> _calleeDepth;
++		/// Region each function was allowed to be decoded in (its exact
++		/// extent, or its flow-only region).
++		std::map<common::Address, common::AddressRange> _fncDecodeRegion;
++		bool isOutsideSelectedDecoding(common::Address a) const;
++		void handleJumpOutOfFunction(
++				common::Address callerFnc,
++				common::Address target);
++
+ 		/// Name of all extern functions gathered from object files
+ 		std::set<std::string> _externs;
+ 		std::set<common::Address> _imports;
+diff --git a/include/retdec/bin2llvmir/optimizations/decoder/decoder_ranges.h b/include/retdec/bin2llvmir/optimizations/decoder/decoder_ranges.h
+index 13eef01..eb24981 100644
+--- a/include/retdec/bin2llvmir/optimizations/decoder/decoder_ranges.h
++++ b/include/retdec/bin2llvmir/optimizations/decoder/decoder_ranges.h
+@@ -22,6 +22,11 @@ class RangesToDecode
+ 		void addPrimary(const common::AddressRange& r);
+ 		void addAlternative(common::Address s, common::Address e);
+ 		void addAlternative(const common::AddressRange& r);
++		/// Flow-only range: code in it is decoded only when control flow
++		/// reaches it (calls, branches, jump tables); it is never swept as
++		/// leftover. Used for a function whose extent is not known up front,
++		/// so that the decoder itself finds where the function ends.
++		void addFlowOnly(common::Address s, common::Address e);
+ 		void promoteAlternativeToPrimary();
+ 
+ 		void remove(common::Address s, common::Address e);
+@@ -37,6 +42,7 @@ class RangesToDecode
+ 
+ 		const common::AddressRange* getPrimary(common::Address a) const;
+ 		const common::AddressRange* getAlternative(common::Address a) const;
++		const common::AddressRange* getFlowOnly(common::Address a) const;
+ 		const common::AddressRange* get(common::Address a) const;
+ 
+ 		void setArchitectureInstructionAlignment(unsigned a);
+@@ -51,6 +57,7 @@ class RangesToDecode
+ 	private:
+ 		common::AddressRangeContainer _primaryRanges;
+ 		common::AddressRangeContainer _alternativeRanges;
++		common::AddressRangeContainer _flowOnlyRanges;
+ 		unsigned archInsnAlign = 0;
+ 		bool _strict = false;
+ };
+diff --git a/include/retdec/bin2llvmir/optimizations/param_return/collector/collector.h b/include/retdec/bin2llvmir/optimizations/param_return/collector/collector.h
+index 45fdc8e..2b4e0ed 100644
+--- a/include/retdec/bin2llvmir/optimizations/param_return/collector/collector.h
++++ b/include/retdec/bin2llvmir/optimizations/param_return/collector/collector.h
+@@ -50,6 +50,9 @@ class Collector
+ 			llvm::Instruction* i,
+ 			std::vector<llvm::StoreInst*>& stores) const;
+ 
++		void removeCalleeSavedRegisterSaves(
++			std::vector<llvm::StoreInst*>& stores) const;
++
+ 		void collectLoadsAfterInstruction(
+ 			llvm::Instruction* i,
+ 			std::vector<llvm::LoadInst*>& loads) const;
+diff --git a/include/retdec/bin2llvmir/optimizations/param_return/param_return.h b/include/retdec/bin2llvmir/optimizations/param_return/param_return.h
+index 4bf1f20..274c353 100644
+--- a/include/retdec/bin2llvmir/optimizations/param_return/param_return.h
++++ b/include/retdec/bin2llvmir/optimizations/param_return/param_return.h
+@@ -68,6 +68,12 @@ class ParamReturn : public llvm::ModulePass
+ 	//
+ 	private:
+ 		void addDataFromCall(DataFlowEntry *dataflow, llvm::CallInst *call) const;
++		void collectPassThroughArgs(DataFlowEntry* dataflow) const;
++		void detectX86RegisterCallingConvention(DataFlowEntry* dataflow) const;
++		bool isEntryValueUsed(llvm::Function* f, llvm::GlobalVariable* reg) const;
++		bool isWrittenBefore(
++				llvm::GlobalVariable* reg,
++				llvm::Instruction* inst) const;
+ 
+ 	// Optimizations.
+ 	//
+@@ -135,6 +141,8 @@ class ParamReturn : public llvm::ModulePass
+ 		Demangler* _demangler = nullptr;
+ 
+ 		std::map<llvm::Value*, DataFlowEntry> _fnc2calls;
++		/// Type-library functions by name, for collectPassThroughArgs().
++		mutable std::map<std::string, llvm::Function*> _ltiFreeFunctions;
+ 		ReachingDefinitionsAnalysis _RDA;
+ 		Collector::Ptr _collector;
+ };
+diff --git a/include/retdec/common/debug_layout.h b/include/retdec/common/debug_layout.h
+new file mode 100644
+index 0000000..20f30d9
+--- /dev/null
++++ b/include/retdec/common/debug_layout.h
+@@ -0,0 +1,57 @@
++/**
++ * @file include/retdec/common/debug_layout.h
++ * @brief Type layouts and variable type names from debug information, for
++ *        naming structure fields and types in the decompiled output.
++ */
++
++#ifndef RETDEC_COMMON_DEBUG_LAYOUT_H
++#define RETDEC_COMMON_DEBUG_LAYOUT_H
++
++#include <cstdint>
++#include <map>
++#include <string>
++#include <vector>
++
++#include "retdec/common/address.h"
++
++namespace retdec {
++namespace common {
++
++/// One field of a structure/class layout, flattened: members of base classes
++/// and nested structures are listed too, with their full access path
++/// ("box.state") and offset from the start of the outer type.
++struct DebugField
++{
++	std::uint64_t offset = 0;
++	std::uint64_t size = 0;
++	std::string path;
++	/// Structure/class the field points to (layout key), else empty.
++	std::string pointee;
++	/// For an array field: size of one element (else 0) and the structure
++	/// its elements point to, if they are pointers to one.
++	std::uint64_t elemSize = 0;
++	std::string elemPointee;
++};
++
++/// Type name -> its fields sorted by offset.
++using DebugLayouts = std::map<std::string, std::vector<DebugField>>;
++
++/// What debug information says about one parameter or local variable.
++struct DebugVarType
++{
++	/// Type as written in the source, if it is a named type or a pointer to
++	/// one (e.g. "cosmos::CosmosProcessor *", "HWND", "Kind"), else empty.
++	std::string typeName;
++	/// Structure/class/union the variable points to (layout key), else empty.
++	std::string pointee;
++	/// Number of pointer levels in the type (0 for a structure or enum).
++	unsigned pointerLevel = 0;
++};
++
++/// Function start -> variable (debug) name -> type information.
++using DebugVarTypes = std::map<Address, std::map<std::string, DebugVarType>>;
++
++} // namespace common
++} // namespace retdec
++
++#endif
+diff --git a/include/retdec/config/config.h b/include/retdec/config/config.h
+index 00ab2ea..9266494 100644
+--- a/include/retdec/config/config.h
++++ b/include/retdec/config/config.h
+@@ -9,6 +9,7 @@
+ 
+ #include "retdec/common/architecture.h"
+ #include "retdec/common/class.h"
++#include "retdec/common/debug_layout.h"
+ #include "retdec/common/file_format.h"
+ #include "retdec/common/file_type.h"
+ #include "retdec/common/function.h"
+@@ -57,6 +58,12 @@ class Config
+ 		common::VtableContainer vtables;
+ 		common::ClassContainer classes;
+ 		common::PatternContainer patterns;
++
++		/// @name Debug information for the back-end (not serialized).
++		/// @{
++		common::DebugLayouts debugLayouts;
++		common::DebugVarTypes debugVarTypes;
++		/// @}
+ };
+ 
+ } // namespace config
+diff --git a/include/retdec/config/parameters.h b/include/retdec/config/parameters.h
+index c964053..74cfb8f 100644
+--- a/include/retdec/config/parameters.h
++++ b/include/retdec/config/parameters.h
+@@ -132,6 +132,12 @@ class Parameters
+ 		/// Address ranges selected by the user through selective decompilation.
+ 		common::AddressRangeContainer selectedRanges;
+ 
++		/// Selective decode-only mode: starts of functions outside of the
++		/// selected ranges that were decoded whole anyway (direct callees of
++		/// the selected code), so that their parameters can be analyzed.
++		/// Filled by the decoder, not serialized.
++		std::set<common::Address> selectedDecodedCallees;
++
+ 		/// LLVM passes.
+ 		std::vector<std::string> llvmPasses;
+ 
+diff --git a/include/retdec/debugformat/debugformat.h b/include/retdec/debugformat/debugformat.h
+index 7c46391..3e6183e 100644
+--- a/include/retdec/debugformat/debugformat.h
++++ b/include/retdec/debugformat/debugformat.h
+@@ -14,6 +14,7 @@
+ #include <llvm/Support/Format.h>
+ #include <llvm/Support/MemoryBuffer.h>
+ 
++#include "retdec/common/debug_layout.h"
+ #include "retdec/common/function.h"
+ #include "retdec/common/object.h"
+ #include "retdec/common/type.h"
+@@ -87,6 +88,33 @@ class DebugFormat
+ 		retdec::common::TypeContainer types;
+ 
+ 		std::map<retdec::common::Address, retdec::common::Function> functions;
++
++		/// Flattened structure/class layouts by type name (PDB only).
++		retdec::common::DebugLayouts layouts;
++		/// Source types of function parameters and locals (PDB only).
++		retdec::common::DebugVarTypes varTypes;
++
++	private:
++		void addPdbLayout(retdec::pdbparser::PDBTypeDef* type);
++		void flattenPdbFields(
++				retdec::pdbparser::PDBTypeDef* type,
++				std::uint64_t base,
++				const std::string& prefix,
++				unsigned depth,
++				std::vector<retdec::common::DebugField>& out);
++		retdec::pdbparser::PDBTypeDef* resolvePdbForward(
++				retdec::pdbparser::PDBTypeDef* type);
++		retdec::common::DebugVarType describePdbVarType(
++				retdec::pdbparser::PDBTypeDef* type);
++		std::string spellPdbType(
++				retdec::pdbparser::PDBTypeDef* type,
++				retdec::pdbparser::PDBTypeDef** target = nullptr,
++				unsigned* pointerLevel = nullptr);
++		void buildPdbTypedefNames();
++
++		/// Spelling of a structure/enum type or a pointer to one ("_FOO",
++		/// "HWND__ *") -> the typedef the source most likely used for it.
++		std::map<std::string, std::string> _typedefFor;
+ };
+ 
+ } // namespace debugformat
+diff --git a/include/retdec/llvmir2hll/hll/debug_field_namer.h b/include/retdec/llvmir2hll/hll/debug_field_namer.h
+new file mode 100644
+index 0000000..0ea0baf
+--- /dev/null
++++ b/include/retdec/llvmir2hll/hll/debug_field_namer.h
+@@ -0,0 +1,115 @@
++/**
++* @file include/retdec/llvmir2hll/hll/debug_field_namer.h
++* @brief Names memory accesses after structure fields known from debug
++*        information (e.g. @c this->engineLock instead of
++*        <tt>*(int32_t *)(v1 + 2008)</tt>).
++*/
++
++#ifndef RETDEC_LLVMIR2HLL_HLL_DEBUG_FIELD_NAMER_H
++#define RETDEC_LLVMIR2HLL_HLL_DEBUG_FIELD_NAMER_H
++
++#include <cstdint>
++#include <map>
++#include <string>
++
++#include "retdec/common/debug_layout.h"
++#include "retdec/llvmir2hll/support/smart_ptr.h"
++
++namespace retdec {
++namespace llvmir2hll {
++
++class DerefOpExpr;
++class Expression;
++class Function;
++class Type;
++class Variable;
++
++class DebugFieldNamer
++{
++public:
++	/// A memory access recognized as a field access.
++	struct Access
++	{
++		/// What to emit in front of "->": a variable, or another (field)
++		/// dereference.
++		ShPtr<Expression> base;
++		/// When non-empty, the base is emitted as "((baseCast)base)".
++		std::string baseCast;
++		/// Field path, e.g. "state.count" or "buf[2]".
++		std::string path;
++		/// When set, the access reads/writes a part of the field with
++		/// another type: emitted as "*(accessType *)&base->path".
++		ShPtr<Type> accessType;
++		/// Variable index into the array field ending the path, if any.
++		ShPtr<Expression> index;
++		/// The address of the field is taken ("&base->path").
++		bool addressOf = false;
++	};
++
++public:
++	DebugFieldNamer(
++			const common::DebugLayouts& layouts,
++			const common::DebugVarTypes& varTypes,
++			unsigned pointerSize);
++
++	void startFunction(ShPtr<Function> func);
++	void endFunction();
++
++	bool match(ShPtr<DerefOpExpr> expr, Access& access) const;
++	bool matchAddress(ShPtr<Expression> expr, Access& access) const;
++	std::string declarationType(ShPtr<Variable> var) const;
++
++private:
++	struct FieldHit
++	{
++		std::string path;
++		std::uint64_t size = 0;
++		std::string pointee;
++	};
++
++	bool findField(
++			const std::string& type,
++			std::uint64_t offset,
++			std::uint64_t accessSize,
++			bool preferOuter,
++			FieldHit& hit) const;
++	bool findArrayField(
++			const std::string& type,
++			std::uint64_t offset,
++			std::uint64_t elemSize,
++			FieldHit& hit) const;
++	bool resolveAccess(
++			ShPtr<Expression> address,
++			std::uint64_t accessSize,
++			bool addressOf,
++			Access& access,
++			FieldHit& hit,
++			unsigned depth) const;
++	std::string pointeeOf(ShPtr<Expression> expr, unsigned depth) const;
++	ShPtr<Variable> rootVariable(ShPtr<Variable> var) const;
++	bool matchImpl(
++			ShPtr<DerefOpExpr> expr,
++			Access& access,
++			FieldHit& hit,
++			unsigned depth) const;
++	std::uint64_t sizeOfType(ShPtr<Type> type) const;
++
++private:
++	const common::DebugLayouts& layouts;
++	const common::DebugVarTypes& varTypes;
++	unsigned pointerSize;
++
++	/// Debug information about variables of the current function.
++	const std::map<std::string, common::DebugVarType>* funcVars = nullptr;
++	/// The only value assigned to a variable (variables assigned once).
++	std::map<ShPtr<Variable>, ShPtr<Expression>> singleSource;
++	/// Number of assignments of each variable of the current function.
++	std::map<ShPtr<Variable>, unsigned> assignCount;
++	/// Parameters of the current function.
++	std::map<ShPtr<Variable>, bool> params;
++};
++
++} // namespace llvmir2hll
++} // namespace retdec
++
++#endif
+diff --git a/include/retdec/llvmir2hll/hll/hll_writer.h b/include/retdec/llvmir2hll/hll/hll_writer.h
+index 9d1080d..873619e 100644
+--- a/include/retdec/llvmir2hll/hll/hll_writer.h
++++ b/include/retdec/llvmir2hll/hll/hll_writer.h
+@@ -26,6 +26,7 @@ namespace llvmir2hll {
+ 
+ class BinaryOpExpr;
+ class BracketManager;
++class DebugFieldNamer;
+ class UnaryOpExpr;
+ 
+ /**
+@@ -55,6 +56,8 @@ public:
+ 	void setOptionUseCompoundOperators(bool use = true);
+ 	/// @}
+ 
++	void setDebugFieldNamer(ShPtr<DebugFieldNamer> namer);
++
+ protected:
+ 	HLLWriter(llvm::raw_ostream &out, const std::string& outputFormat = "");
+ 
+@@ -205,6 +208,9 @@ protected:
+ 	/// Counter for goto labels for the current function.
+ 	std::size_t currFuncGotoLabelCounter;
+ 
++	/// Names structure fields from debug information (may be null).
++	ShPtr<DebugFieldNamer> fieldNamer;
++
+ private:
+ 	/// @name Emission of Meta-Information
+ 	/// @{
+diff --git a/include/retdec/llvmir2hll/hll/hll_writers/c_hll_writer.h b/include/retdec/llvmir2hll/hll/hll_writers/c_hll_writer.h
+index ad2dd9d..4bfd9c7 100644
+--- a/include/retdec/llvmir2hll/hll/hll_writers/c_hll_writer.h
++++ b/include/retdec/llvmir2hll/hll/hll_writers/c_hll_writer.h
+@@ -11,6 +11,7 @@
+ #include <map>
+ #include <string>
+ 
++#include "retdec/llvmir2hll/hll/debug_field_namer.h"
+ #include "retdec/llvmir2hll/hll/hll_writer.h"
+ #include "retdec/llvmir2hll/support/smart_ptr.h"
+ 
+@@ -145,6 +146,7 @@ private:
+ 	void emitHeaderOfFuncReturningPointerToArray(ShPtr<Function> func);
+ 	void emitFunctionParameters(ShPtr<Function> func);
+ 	void emitVarWithType(ShPtr<Variable> var);
++	void emitFieldAccess(const DebugFieldNamer::Access &access);
+ 	void emitPointerToFunc(ShPtr<PointerType> pointerToFuncType,
+ 		ShPtr<Variable> var = nullptr);
+ 	void emitArrayOfFuncPointers(ShPtr<ArrayType> arrayType,
+diff --git a/include/retdec/llvmir2hll/llvm/llvmir2bir_converter/cfg_node.h b/include/retdec/llvmir2hll/llvm/llvmir2bir_converter/cfg_node.h
+index 7c07f96..01b2dc5 100644
+--- a/include/retdec/llvmir2hll/llvm/llvmir2bir_converter/cfg_node.h
++++ b/include/retdec/llvmir2hll/llvm/llvmir2bir_converter/cfg_node.h
+@@ -25,6 +25,7 @@ class Value;
+ namespace retdec {
+ namespace llvmir2hll {
+ 
++class Expression;
+ class Statement;
+ 
+ /**
+@@ -74,6 +75,12 @@ public:
+ 	llvm::Value *getCond() const;
+ 	/// @}
+ 
++	/// @name Condition merged from several branches (a && b, a || b)
++	/// @{
++	ShPtr<Expression> getMergedCond() const;
++	void setMergedCond(ShPtr<Expression> cond);
++	/// @}
++
+ 	/// @name Operations with node's body
+ 	/// @{
+ 	ShPtr<Statement> getBody() const;
+@@ -143,6 +150,10 @@ private:
+ 
+ 	/// A successor of the high-level statement represented by this node.
+ 	ShPtr<CFGNode> statementSuccessor;
++
++	/// When set, the branch condition of this node (the successors are in
++	/// the order true, false) replacing the one of the last basic block.
++	ShPtr<Expression> mergedCond;
+ };
+ 
+ } // namespace llvmir2hll
+diff --git a/include/retdec/llvmir2hll/llvm/llvmir2bir_converter/structure_converter.h b/include/retdec/llvmir2hll/llvm/llvmir2bir_converter/structure_converter.h
+index a60d356..bd71b3a 100644
+--- a/include/retdec/llvmir2hll/llvm/llvmir2bir_converter/structure_converter.h
++++ b/include/retdec/llvmir2hll/llvm/llvmir2bir_converter/structure_converter.h
+@@ -133,6 +133,13 @@ private:
+ 	void reduceToSequence(ShPtr<CFGNode> node);
+ 	void reduceToSequenceClone(ShPtr<CFGNode> node);
+ 	void reduceToIfElseStatement(ShPtr<CFGNode> node);
++	bool isShortCircuitCondition(const ShPtr<CFGNode> &node,
++		std::size_t succ) const;
++	void reduceToShortCircuitCondition(ShPtr<CFGNode> node, std::size_t succ);
++	ShPtr<Expression> getBranchCond(const ShPtr<CFGNode> &node) const;
++	bool startsWithPHI(const ShPtr<CFGNode> &node) const;
++	bool duplicateSmallJoin(ShPtr<CFGNode> region);
++	bool canDuplicateBody(ShPtr<Statement> stmt, unsigned &count) const;
+ 	void reduceToIfStatement(ShPtr<CFGNode> node, std::size_t succ);
+ 	void reduceToIfStatementClone(ShPtr<CFGNode> node, std::size_t succ);
+ 	void reduceToIfElseStatementWithBreakInLoop(ShPtr<CFGNode> node,
+@@ -313,6 +320,11 @@ private:
+ 
+ 	/// The resulting module in BIR.
+ 	ShPtr<Module> resModule;
++
++	/// Number of join nodes duplicated in the current function and the
++	/// number of statements in them (limits code growth).
++	std::size_t duplicatedNodes = 0;
++	std::size_t duplicatedStmts = 0;
+ };
+ 
+ } // namespace llvmir2hll
+diff --git a/include/retdec/llvmir2hll/utils/string.h b/include/retdec/llvmir2hll/utils/string.h
+index 636ee22..68e2ef2 100644
+--- a/include/retdec/llvmir2hll/utils/string.h
++++ b/include/retdec/llvmir2hll/utils/string.h
+@@ -17,6 +17,8 @@ namespace llvmir2hll {
+ 
+ std::string makeIdentifierValid(const std::string &id);
+ 
++std::string makeNameReadable(const std::string &name);
++
+ std::string getAddressFromName(const std::string &name,
+ 	const std::string &prefix = "0x");
+ 
+diff --git a/include/retdec/pdbparser/pdb_info.h b/include/retdec/pdbparser/pdb_info.h
+index c371705..8ba1d92 100644
+--- a/include/retdec/pdbparser/pdb_info.h
++++ b/include/retdec/pdbparser/pdb_info.h
+@@ -699,6 +699,7 @@ typedef enum _SYM_ENUM_e
+ 	S_LMANPROC = 0x0000112B,
+ 	S_TRAMPOLINE = 0x0000112C,
+ 	S_MANCONSTANT = 0x0000112D,
++	S_LOCAL = 0x0000113E,  // Local variable or parameter (modern MSVC PDBs)
+ 	S_RECTYPE_LAST = 0x0000112D,
+ 	S_RECTYPE_MAX = 0x0000112E
+ } SYM_ENUM_e, *PSYM_ENUM_e, **PPSYM_ENUM_e;
+@@ -3738,9 +3739,9 @@ typedef struct _LOCALSYM
+ 		/*002*/
+ 		PDB_WORD rectyp;  // record type
+ 		/*004*/
+-		PDB_DWORD unknown1;
++		PDB_DWORD typind;  // Type index
+ 		/*008*/
+-		PDB_WORD unknown2;
++		PDB_WORD flags;  // CV_LVARFLAGS, bit 0 = fIsParam
+ 		/*00A*/
+ 		PDB_BYTE name[1];
+ 		/*00B*/} LOCALSYM;
+diff --git a/include/retdec/pdbparser/pdb_symbols.h b/include/retdec/pdbparser/pdb_symbols.h
+index 77dd868..bd4dca5 100644
+--- a/include/retdec/pdbparser/pdb_symbols.h
++++ b/include/retdec/pdbparser/pdb_symbols.h
+@@ -23,7 +23,12 @@ class PDBSymbols;
+ // Local variable location
+ enum ePDBLocVarLocation
+ {
+-	PDBLVLOC_REGISTER, PDBLVLOC_BPREL32, PDBLVLOC_REGREL32
++	PDBLVLOC_REGISTER, PDBLVLOC_BPREL32, PDBLVLOC_REGREL32,
++	/// Location not described (yet): S_LOCAL before its S_DEFRANGE_* records.
++	PDBLVLOC_UNKNOWN,
++	/// On stack, @c offset relative to the stack pointer at function entry
++	/// (the same base the decompiler uses for its stack variables).
++	PDBLVLOC_ENTRY_STACK
+ };
+ 
+ // PDB local variable
+@@ -87,9 +92,32 @@ class PDBFunction
+ 		void parse_line_info(LineInfoHeader *hdr);  // Parse line information
+ 		std::string getNameWithOverloadIndex() const;
+ 	private:
++		PDBLocalVariable* find_variable(const char* name);
++		PDBLocalVariable* pending_variable();
++		void set_frame_relative_location(PDBLocalVariable& var, bool isParam,
++		        int baseRegister, int offset);
++		int frame_base_register(bool isParam) const;
++		bool add_or_merge_variable(const PDBLocalVariable& var, bool isParam);
++
+ 		int args_remain = 0;  // Number of arguments remaining to add
+ 		int cur_block = 0;  // Number of current block
+ 		int depth = 0;  // Depth of blocks
++
++		// Stack frame from S_FRAMEPROC.
++		bool has_frameproc = false;
++		unsigned int frame_size = 0;  // Fixed local frame (sub esp/rsp)
++		unsigned int saved_regs_size = 0;  // Callee-saved register pushes
++		unsigned int frame_flags = 0;  // Encoded local/param base pointers
++		bool is_x64 = false;
++
++		// Variable described by the last S_LOCAL, waiting for its
++		// S_DEFRANGE_* location records: index, and argument or local.
++		int pending_index = -1;
++		bool pending_is_arg = false;
++
++		// Nesting of S_INLINESITE blocks: variables there belong to an
++		// inlined callee - its parameters are locals of this function.
++		int inline_depth = 0;
+ };
+ 
+ // PDB function map (key is address)
+@@ -173,6 +201,16 @@ class PDBSymbols
+ 		}
+ 		;
+ 
++		/// Target machine from the DBI header (IMAGE_FILE_MACHINE_*).
++		void set_machine(unsigned int m)
++		{
++			machine = m;
++		}
++		bool is_x64() const
++		{
++			return machine == 0x8664;  // IMAGE_FILE_MACHINE_AMD64
++		}
++
+ 		// Printing methods
+ 		void dump_global_symbols(void);
+ 		void dump_module_symbols(int index);
+@@ -195,6 +233,7 @@ class PDBSymbols
+ 		PDBSectionsVec & sections;  // sections
+ 		PDBTypes * types;  // types
+ 		bool parsed;  // modules are parsed
++		unsigned int machine = 0;  // IMAGE_FILE_MACHINE_* from the DBI header
+ 
+ 		// Data containers
+ 		PDBFunctionAddressMap functions;  // Map of functions (key is address)
+diff --git a/include/retdec/pdbparser/pdb_types.h b/include/retdec/pdbparser/pdb_types.h
+index 493a26a..7fd4e69 100644
+--- a/include/retdec/pdbparser/pdb_types.h
++++ b/include/retdec/pdbparser/pdb_types.h
+@@ -29,7 +29,9 @@ typedef std::map<std::string, PDBTypeDef *> PDBTypeDefNameMap;
+ // Field type
+ enum ePDBFieldType
+ {
+-	PDBFIELD_ENUMERATE, PDBFIELD_MEMBER
++	PDBFIELD_ENUMERATE, PDBFIELD_MEMBER,
++	/// Base class: stored in Member (offset, type, empty name).
++	PDBFIELD_BASECLASS
+ };
+ 
+ // Enum member
+@@ -501,6 +503,7 @@ class PDBTypeStruct : public PDBTypeDef
+ 		// Type-specific members
+ 		unsigned int struct_count;  // Number of members
+ 		std::vector<PDBTypeFieldMember *> struct_members;  // Members
++		std::vector<PDBTypeFieldMember *> struct_bases;  // Base classes (offset, type)
+ 		std::string struct_name;  // Struct name
+ };
+ 
+@@ -573,6 +576,8 @@ class PDBTypeClass : public PDBTypeDef
+ 		// Type-specific members
+ 		unsigned int class_count;  // Number of members
+ 		char * class_name;  // Class name
++		std::vector<PDBTypeFieldMember *> class_members;  // Data members
++		std::vector<PDBTypeFieldMember *> class_bases;  // Base classes (offset, type)
+ 		//TODO methods, attributes, etc...
+ };
+ 
+@@ -633,6 +638,7 @@ class PDBTypes
+ 		PDBTypeDefIndexMap types;  // Map of type definitions (key is type index)
+ 		PDBTypeDefIndexMap types_fully_defined;  // Map of fully defined types (key is type index)
+ 		PDBTypeDefNameMap types_byname;  // Map of fully defined types (key is type name)
++		PDBTypeDefNameMap typedefs_byname;  // Map of typedef names from S_UDT records (HWND, LPARAM, ...)
+ };
+ 
+ } // namespace pdbparser
+diff --git a/src/bin2llvmir/optimizations/decoder/decoder.cpp b/src/bin2llvmir/optimizations/decoder/decoder.cpp
+index bdc565d..e279d70 100644
+--- a/src/bin2llvmir/optimizations/decoder/decoder.cpp
++++ b/src/bin2llvmir/optimizations/decoder/decoder.cpp
+@@ -195,6 +195,14 @@ void Decoder::decodeJumpTarget(const JumpTarget& jt)
+ 
+ 	bool alternative = false;
+ 	auto* range = _ranges.getPrimary(start);
++	if (range == nullptr
++			&& (jt.getType() <= JumpTarget::eType::CONTROL_FLOW_RETURN_TARGET
++			|| jt.getType() == JumpTarget::eType::SELECTED_RANGE_START))
++	{
++		// Flow-only ranges accept only code reached by control flow (or the
++		// selected start itself) - not exports/symbols that merely lie there.
++		range = _ranges.getFlowOnly(start);
++	}
+ 	if (range == nullptr && jt.getType() < JumpTarget::eType::LEFTOVER)
+ 	{
+ 		range = _ranges.getAlternative(start);
+@@ -518,6 +526,7 @@ bool Decoder::getJumpTargetsFromInstruction(
+ 			}
+ 
+ 			auto m = determineMode(tr.capstoneInsn, t);
++			addSelectedCallee(getFunctionAddress(pCall->getFunction()), t, false);
+ 			getOrCreateCallTarget(t, tFnc, tBb);
+ 
+ 			if (tFnc)
+@@ -622,6 +631,12 @@ bool Decoder::getJumpTargetsFromInstruction(
+ 
+ 			auto m = determineMode(tr.capstoneInsn, t);
+ 
++			if (_config->getConfig().parameters.isSelectedDecodeOnly())
++			{
++				handleJumpOutOfFunction(
++						getFunctionAddress(pCall->getFunction()), t);
++			}
++
+ 			getOrCreateBranchTarget(t, tBb, tFnc, pCall);
+ 			if (tBb
+ 					&& tBb->getParent() == pCall->getFunction()
+@@ -632,6 +647,9 @@ bool Decoder::getJumpTargetsFromInstruction(
+ 			else if (tFnc)
+ 			{
+ 				transformToCall(pCall, tFnc);
++				// Tail call: decode the target like a call target, and keep
++				// following such jumps along thunk/wrapper chains.
++				addSelectedCallee(getFunctionAddress(pCall->getFunction()), t, true);
+ 			}
+ 
+ 			// TODO: if target was from load of import addr, do not add it,
+@@ -718,6 +736,13 @@ bool Decoder::getJumpTargetsFromInstruction(
+ 			}
+ 
+ 			auto m = determineMode(tr.capstoneInsn, t);
++
++			if (_config->getConfig().parameters.isSelectedDecodeOnly())
++			{
++				handleJumpOutOfFunction(
++						getFunctionAddress(pCall->getFunction()), t);
++			}
++
+ 			getOrCreateBranchTarget(t, tBb, tFnc, pCall);
+ 
+ 			llvm::BasicBlock* tBbN = nullptr;
+diff --git a/src/bin2llvmir/optimizations/decoder/decoder_init.cpp b/src/bin2llvmir/optimizations/decoder/decoder_init.cpp
+index 3e6e368..b0960f8 100644
+--- a/src/bin2llvmir/optimizations/decoder/decoder_init.cpp
++++ b/src/bin2llvmir/optimizations/decoder/decoder_init.cpp
+@@ -8,6 +8,7 @@
+ #include "retdec/utils/string.h"
+ 
+ #include "retdec/loader/loader/elf/elf_image.h"
++#include "retdec/fileformat/file_format/pe/pe_format.h"
+ 
+ using namespace llvm;
+ using namespace retdec::capstone2llvmir;
+@@ -334,15 +335,303 @@ void Decoder::initAllowedRangesWithSegments()
+ 	}
+ }
+ 
++/**
++ * Selective decode-only mode: collect what is known about function boundaries
++ * in the file - exact extents from the PE32+ exception directory
++ * (RUNTIME_FUNCTION) and from debug info (PDB), and function starts from
++ * exports and symbols.
++ */
++void Decoder::initKnownFunctionBounds()
++{
++	auto* ff = _image->getFileFormat();
++
++	if (auto* pe = dynamic_cast<const PeFormat*>(ff);
++			pe && _config->getConfig().architecture.isX86_64())
++	{
++		std::uint64_t dirAddr = 0, dirSize = 0;
++		std::uint64_t imageBase = 0;
++		pe->getImageBaseAddress(imageBase);
++		if (pe->getDataDirectoryAbsolute(
++				PeLib::PELIB_IMAGE_DIRECTORY_ENTRY_EXCEPTION, dirAddr, dirSize)
++				&& dirAddr != 0)
++		{
++			auto* img = _image->getImage();
++			for (std::uint64_t off = 0; off + 12 <= dirSize; off += 12)
++			{
++				std::uint64_t s = 0, e = 0;
++				if (!img->getXByte(dirAddr + off, 4, s)
++						|| !img->getXByte(dirAddr + off + 4, 4, e))
++				{
++					break;
++				}
++				if (s != 0 && e > s)
++				{
++					_knownFncExtents.emplace(imageBase + s, imageBase + e);
++				}
++			}
++		}
++	}
++
++	if (_debug)
++	{
++		for (auto& p : _debug->functions)
++		{
++			auto& f = p.second;
++			if (f.getStart().isDefined() && f.getEnd().isDefined()
++					&& f.getEnd() > f.getStart())
++			{
++				_knownFncExtents.emplace(f.getStart(), f.getEnd());
++			}
++		}
++	}
++
++	for (auto& p : _knownFncExtents)
++	{
++		_knownFncStarts.insert(p.first);
++	}
++	if (auto* exTbl = ff->getExportTable())
++	{
++		for (const auto& exp : *exTbl)
++		{
++			common::Address addr = exp.getAddress();
++			if (addr.isDefined())
++			{
++				_knownFncStarts.insert(addr);
++			}
++		}
++	}
++	for (const auto* t : ff->getSymbolTables())
++	for (const auto& s : *t)
++	{
++		unsigned long long a = 0;
++		if (s->isFunction() && s->getRealAddress(a))
++		{
++			_knownFncStarts.insert(a);
++		}
++	}
++
++	LOG << "\t" << "known function extents: " << _knownFncExtents.size()
++			<< ", starts: " << _knownFncStarts.size() << std::endl;
++}
++
++/**
++ * Selective decode-only mode: make the function at @a start decodable.
++ * With an exact extent (exception table, debug info) the whole extent is a
++ * primary range. Without it, the region up to the next known function (or
++ * the end of the segment) becomes flow-only: the decoder follows the
++ * function's own control flow there, including jump tables, and so finds
++ * the real end of the function itself.
++ * @return @c true if a range was added.
++ */
++bool Decoder::addFunctionToDecode(Address start)
++{
++	// Already handled (its ranges are removed from _ranges once decoded).
++	if (_fncDecodeRegion.count(start)
++			|| _ranges.getPrimary(start)
++			|| _ranges.getFlowOnly(start))
++	{
++		return false;
++	}
++
++	auto eIt = _knownFncExtents.find(start);
++	if (eIt != _knownFncExtents.end())
++	{
++		_ranges.addPrimary(eIt->first, eIt->second);
++		_fncDecodeRegion.emplace(start, AddressRange(eIt->first, eIt->second));
++		LOG << "\t\t" << "function extent @ "
++				<< AddressRange(eIt->first, eIt->second) << std::endl;
++		return true;
++	}
++
++	auto* seg = _image->getImage()->getSegmentFromAddress(start);
++	if (seg == nullptr)
++	{
++		return false;
++	}
++	// Only code: never decode data (import slots, pointers, tables) as a
++	// function body.
++	if (auto* sec = seg->getSecSeg();
++			sec && !sec->isCode() && !sec->isCodeAndData())
++	{
++		return false;
++	}
++
++	// Up to the next function we know of, or the end of the segment.
++	Address end = seg->getPhysicalEndAddress();
++	auto nIt = _knownFncStarts.upper_bound(start);
++	if (nIt != _knownFncStarts.end() && *nIt < end)
++	{
++		end = *nIt;
++	}
++	auto rIt = _fncDecodeRegion.upper_bound(start);
++	if (rIt != _fncDecodeRegion.end() && rIt->first < end)
++	{
++		end = rIt->first;
++	}
++	if (end <= start)
++	{
++		return false;
++	}
++
++	_ranges.addFlowOnly(start, end);
++	_fncDecodeRegion.emplace(start, AddressRange(start, end));
++	LOG << "\t\t" << "flow-only function region @ "
++			<< AddressRange(start, end) << std::endl;
++	return true;
++}
++
++/**
++ * Selective decode-only mode: debug/symbol/export functions outside of the
++ * regions being decoded get no jump target and no LLVM function up front.
++ * With a big PDB these are hundreds of thousands of functions that would
++ * never be decoded but cost minutes; a function that a decoded call reaches
++ * is created on demand, with the same name and flags.
++ */
++bool Decoder::isOutsideSelectedDecoding(Address a) const
++{
++	return _config->getConfig().parameters.isSelectedDecodeOnly()
++			&& _ranges.getPrimary(a) == nullptr
++			&& _ranges.getFlowOnly(a) == nullptr;
++}
++
++/**
++ * Selective decode-only mode: a branch from a function leads out of the
++ * region that function is decoded in. It is a tail jump to another function
++ * (the decoder would otherwise leave it unresolved): make a function there
++ * and decode it like a tail-call target.
++ */
++void Decoder::handleJumpOutOfFunction(Address callerFnc, Address target)
++{
++	auto rIt = _fncDecodeRegion.find(callerFnc);
++	if (rIt == _fncDecodeRegion.end()
++			|| rIt->second.contains(target)
++			|| _selectedDecodeRanges.getRange(target) != nullptr
++			|| _imports.count(target))
++	{
++		return;
++	}
++	auto* seg = _image->getImage()->getSegmentFromAddress(target);
++	auto* sec = seg ? seg->getSecSeg() : nullptr;
++	if (seg == nullptr || (sec && !sec->isCode() && !sec->isCodeAndData()))
++	{
++		return;
++	}
++
++	// A jump into the body of another function (e.g. a cold part of a
++	// function jumping back to its main part) is not a tail call - only a
++	// jump to a function start is. The body is known either from code that
++	// is already decoded, or from an exact extent (exception table, PDB).
++	auto* bb = getBasicBlockAtAddress(target);
++	if (bb == nullptr)
++	{
++		bb = getBasicBlockContainingAddress(target);
++	}
++	if (bb && getFunctionAddress(bb->getParent()) != target)
++	{
++		return;
++	}
++	auto kIt = _knownFncExtents.upper_bound(target);
++	if (kIt != _knownFncExtents.begin())
++	{
++		--kIt;
++		if (kIt->first != target && kIt->first < target && target < kIt->second)
++		{
++			return;
++		}
++	}
++
++	if (getFunctionAtAddress(target) == nullptr)
++	{
++		createFunction(target);
++	}
++	addSelectedCallee(callerFnc, target, true);
++}
++
++/**
++ * Selective decode-only mode: a direct call (or tail jump) from a selected
++ * function leads out of the selected ranges. Decode the callee too, so that
++ * the parameter analysis sees which argument registers it reads. Its body is
++ * dropped later by SelectFunctions and does not reach the output.
++ *
++ * Calls are followed up to a few levels deep: a callee that only passes its
++ * parameters on to its own callee (a wrapper) reads them only through that
++ * call, so the next level is needed to see them. Tail jumps (thunks,
++ * incremental-linking stubs, cold parts of functions, wrappers ending with a
++ * jump) do not count as a level - the target's parameters are the
++ * parameters of the jumping function. Each function is added only once, so
++ * cycles end by themselves.
++ *
++ * @param callerFnc Start of the function that contains the call or jump.
++ * @param callee    Target.
++ * @param tailJump  @c true for a tail jump, @c false for a call.
++ */
++void Decoder::addSelectedCallee(
++		Address callerFnc,
++		Address callee,
++		bool tailJump)
++{
++	const unsigned maxCallDepth = 3;
++
++	auto& params = _config->getConfig().parameters;
++	if (!params.isSelectedDecodeOnly()
++			|| callerFnc.isUndefined()
++			|| _selectedDecodeRanges.getRange(callee) != nullptr
++			// Imports keep their declaration: their parameters come from
++			// type information, and their "address" is the import slot.
++			|| _imports.count(callee))
++	{
++		return;
++	}
++
++	unsigned callerDepth = 0;
++	if (_selectedDecodeRanges.getRange(callerFnc) != nullptr)
++	{
++		callerDepth = 0;
++	}
++	else if (params.selectedDecodedCallees.count(callerFnc))
++	{
++		callerDepth = _calleeDepth[callerFnc];
++	}
++	else
++	{
++		return;
++	}
++
++	unsigned depth = tailJump ? callerDepth : callerDepth + 1;
++	if (depth > maxCallDepth)
++	{
++		return;
++	}
++
++	if (addFunctionToDecode(callee))
++	{
++		params.selectedDecodedCallees.insert(callee);
++		_calleeDepth[callee] = depth;
++		LOG << "\t\t" << (tailJump ? "tail jump" : "call")
++				<< " target decoded too @ " << callee
++				<< " (depth " << depth << ")" << std::endl;
++	}
++}
++
+ void Decoder::initAllowedRangesWithConfig()
+ {
+ 	LOG << "\n" << "initAllowedRangesWithConfig():" << std::endl;
+ 
+ 	std::set<std::string> foundFs;
+ 
++	initKnownFunctionBounds();
++
+ 	for (auto &p : _config->getConfig().parameters.selectedRanges)
+ 	{
+-		_ranges.addPrimary(p);
++		_selectedDecodeRanges.insert(p.getStart(), p.getEnd());
++		// A range shorter than one instruction means "the function at this
++		// address" with its size unknown to the caller: let the decoder find
++		// the whole function instead of decoding a single byte.
++		if (p.getSize() > 1 || !addFunctionToDecode(p.getStart()))
++		{
++			_ranges.addPrimary(p);
++			_fncDecodeRegion.emplace(p.getStart(), p);
++		}
+ 		LOG << "\t" << "[+] selected range @ " << p << std::endl;
+ 
+ 		if (auto* jt = _jumpTargets.push(
+@@ -382,6 +671,8 @@ void Decoder::initAllowedRangesWithConfig()
+ 			Address end = df.getEnd();
+ 
+ 			_ranges.addPrimary(start, end);
++			_selectedDecodeRanges.insert(start, end);
++			_fncDecodeRegion.emplace(start, AddressRange(start, end));
+ 			LOG << "\t" << "[+] selected range from debug @ "
+ 					<< AddressRange(start, end) << std::endl;
+ 
+@@ -818,6 +1109,12 @@ void Decoder::initJumpTargetsExports()
+ 			continue;
+ 		}
+ 
++		if (isOutsideSelectedDecoding(addr))
++		{
++			_exports.emplace(addr);  // still marked when created on demand
++			continue;
++		}
++
+ 		if (auto* jt = _jumpTargets.push(
+ 				addr,
+ 				JumpTarget::eType::EXPORT,
+@@ -862,6 +1159,12 @@ void Decoder::initJumpTargetsSymbols()
+ 			sz = tmpSz;
+ 		}
+ 
++		if (isOutsideSelectedDecoding(addr))
++		{
++			_symbols.insert(addr);  // still known when created on demand
++			continue;
++		}
++
+ 		if (auto* jt = _jumpTargets.push(
+ 				addr,
+ 				JumpTarget::eType::SYMBOL,
+@@ -909,6 +1212,13 @@ void Decoder::initJumpTargetsDebug()
+ 			sz = tmpSz.getValue();
+ 		}
+ 
++		if (isOutsideSelectedDecoding(addr))
++		{
++			// Still marked as coming from debug info when created on demand.
++			_debugFncs.emplace(addr, &f);
++			continue;
++		}
++
+ 		if (auto* jt = _jumpTargets.push(
+ 				addr,
+ 				JumpTarget::eType::DEBUG,
+diff --git a/src/bin2llvmir/optimizations/decoder/decoder_ranges.cpp b/src/bin2llvmir/optimizations/decoder/decoder_ranges.cpp
+index 994034b..329ad5f 100644
+--- a/src/bin2llvmir/optimizations/decoder/decoder_ranges.cpp
++++ b/src/bin2llvmir/optimizations/decoder/decoder_ranges.cpp
+@@ -50,6 +50,15 @@ void RangesToDecode::addAlternative(const common::AddressRange& r)
+ 	addAlternative(r.getStart(), r.getEnd());
+ }
+ 
++void RangesToDecode::addFlowOnly(common::Address s, common::Address e)
++{
++	s = align(s, archInsnAlign);
++	if (e > s)
++	{
++		_flowOnlyRanges.insert(s, e);
++	}
++}
++
+ void RangesToDecode::promoteAlternativeToPrimary()
+ {
+ 	_primaryRanges = std::move(_alternativeRanges);
+@@ -61,6 +70,7 @@ void RangesToDecode::remove(common::Address s, common::Address e)
+ 	e = align(e, archInsnAlign);
+ 	_primaryRanges.remove(s, e);
+ 	_alternativeRanges.remove(s, e);
++	_flowOnlyRanges.remove(s, e);
+ }
+ 
+ void RangesToDecode::remove(const common::AddressRange& r)
+@@ -186,9 +196,19 @@ const common::AddressRange* RangesToDecode::getAlternative(
+ 	return _alternativeRanges.getRange(a);
+ }
+ 
++const common::AddressRange* RangesToDecode::getFlowOnly(
++		common::Address a) const
++{
++	return _flowOnlyRanges.getRange(a);
++}
++
+ const common::AddressRange* RangesToDecode::get(common::Address a) const
+ {
+ 	auto* p = getPrimary(a);
++	if (p == nullptr)
++	{
++		p = getFlowOnly(a);
++	}
+ 	return p ? p : getAlternative(a);
+ }
+ 
+@@ -203,6 +223,8 @@ std::ostream& operator<<(std::ostream &os, const RangesToDecode& rs)
+ 	os << rs._primaryRanges << std::endl;
+ 	os << "Alternative ranges:" << std::endl;
+ 	os << rs._alternativeRanges << std::endl;
++	os << "Flow-only ranges:" << std::endl;
++	os << rs._flowOnlyRanges << std::endl;
+ 	return os;
+ }
+ 
+diff --git a/src/bin2llvmir/optimizations/param_return/collector/collector.cpp b/src/bin2llvmir/optimizations/param_return/collector/collector.cpp
+index dd60fd6..ff1bdd2 100644
+--- a/src/bin2llvmir/optimizations/param_return/collector/collector.cpp
++++ b/src/bin2llvmir/optimizations/param_return/collector/collector.cpp
+@@ -35,9 +35,68 @@ void Collector::collectCallArgs(CallEntry* ce) const
+ 		ce->getCallInstruction(),
+ 		foundStores);
+ 
++	removeCalleeSavedRegisterSaves(foundStores);
++
+ 	ce->setArgStores(std::move(foundStores));
+ }
+ 
++/**
++ * x86/x64: a stack store of the entry value of a callee-saved register is the
++ * function saving that register (push rbx in the prologue), never an argument
++ * of a later call - even when the saved value happens to lie where a stack
++ * argument of that call would be. With several call sites the common-argument
++ * intersection hides this; with a single one (selective decompilation) it
++ * produced a bogus extra argument.
++ */
++void Collector::removeCalleeSavedRegisterSaves(
++		std::vector<llvm::StoreInst*>& stores) const
++{
++	auto* config = _abi->getConfig();
++	if (!_abi->isX86() || config == nullptr)
++	{
++		return;
++	}
++
++	auto& c = config->getConfig();
++	std::set<std::string> saved;
++	if (c.architecture.isX86_64())
++	{
++		saved = {"rbx", "rbp", "r12", "r13", "r14", "r15"};
++		if (c.fileFormat.isPe())
++		{
++			// Microsoft x64: rsi and rdi are callee-saved too (in System V
++			// they carry parameters).
++			saved.insert({"rsi", "rdi"});
++		}
++	}
++	else
++	{
++		saved = {"ebx", "ebp", "esi", "edi"};
++	}
++
++	stores.erase(
++		std::remove_if(
++			stores.begin(),
++			stores.end(),
++			[this, &saved](StoreInst* s)
++			{
++				if (!_abi->isStackVariable(s->getPointerOperand()))
++				{
++					return false;
++				}
++				auto* l = dyn_cast<LoadInst>(s->getValueOperand());
++				if (l == nullptr
++						|| saved.count(l->getPointerOperand()->getName().str()) == 0)
++				{
++					return false;
++				}
++				// Only the value the register had at the function entry.
++				auto* use = _rda->getUse(l);
++				return use && (use->defs.empty() || use->isUndef());
++			}),
++		stores.end());
++}
++
+ void Collector::collectCallRets(CallEntry* ce) const
+ {
+ 	std::vector<llvm::LoadInst*> foundLoads;
+diff --git a/src/bin2llvmir/optimizations/param_return/param_return.cpp b/src/bin2llvmir/optimizations/param_return/param_return.cpp
+index 48d4d09..1738d82 100644
+--- a/src/bin2llvmir/optimizations/param_return/param_return.cpp
++++ b/src/bin2llvmir/optimizations/param_return/param_return.cpp
+@@ -163,13 +163,252 @@ DataFlowEntry ParamReturn::createDataFlowEntry(Value* calledValue) const
+ 	DataFlowEntry dataflow(calledValue);
+ 
+ 	_collector->collectDefArgs(&dataflow);
++	collectPassThroughArgs(&dataflow);
+ 	_collector->collectDefRets(&dataflow);
+ 
+ 	collectExtraData(&dataflow);
++	detectX86RegisterCallingConvention(&dataflow);
+ 
+ 	return dataflow;
+ }
+ 
++/**
++ * 32-bit x86: a function with no other source of its calling convention
++ * (debug info, type libraries, demangled name, config) that takes its
++ * arguments in ECX (and EDX) is __thiscall (__fastcall). Without this, the
++ * default cdecl drops those register arguments - in the function's signature
++ * and at every call of it.
++ *
++ * A register is an argument when the function uses the value it had at the
++ * entry. Not counted: "push ecx" that only reserves a stack slot (a common
++ * MSVC prologue idiom) - the pushed value is overwritten before any read.
++ */
++void ParamReturn::detectX86RegisterCallingConvention(DataFlowEntry* de) const
++{
++	if (!_config->getConfig().architecture.isX86_32()
++			|| !de->hasDefinition()
++			|| de->getCallingConvention() != CallingConvention::ID::CC_UNKNOWN
++			|| !de->argTypes().empty()
++			|| de->isVoidarg())
++	{
++		return;
++	}
++
++	auto* f = de->getFunction();
++	bool ecx = false, edx = false;
++	for (auto* a : de->args())
++	{
++		auto* reg = dyn_cast<GlobalVariable>(a);
++		if (reg == nullptr)
++		{
++			continue;
++		}
++		if (reg->getName() == "ecx")
++		{
++			ecx = isEntryValueUsed(f, reg);
++		}
++		else if (reg->getName() == "edx")
++		{
++			edx = isEntryValueUsed(f, reg);
++		}
++	}
++
++	if (ecx && edx)
++	{
++		de->setCallingConvention(CallingConvention::ID::CC_FASTCALL);
++		LOG << "\t" << f->getName().str() << ": fastcall (ecx, edx)" << std::endl;
++	}
++	else if (ecx)
++	{
++		// One register argument: thiscall and fastcall lay it out the same.
++		de->setCallingConvention(CallingConvention::ID::CC_THISCALL);
++		LOG << "\t" << f->getName().str() << ": thiscall (ecx)" << std::endl;
++	}
++}
++
++/**
++ * @return @c true if function @a f uses the value register @a reg had at its
++ * entry for anything but a stack store that is never read back.
++ */
++bool ParamReturn::isEntryValueUsed(Function* f, GlobalVariable* reg) const
++{
++	for (auto& bb : *f)
++	for (auto& i : bb)
++	{
++		auto* l = dyn_cast<LoadInst>(&i);
++		if (l == nullptr || l->getPointerOperand() != reg)
++		{
++			continue;
++		}
++		auto* use = _RDA.getUse(l);
++		if (use == nullptr || !(use->defs.empty() || use->isUndef()))
++		{
++			continue;  // not the entry value
++		}
++
++		for (auto* u : l->users())
++		{
++			auto* s = dyn_cast<StoreInst>(u);
++			if (s && s->getValueOperand() == l
++					&& _abi->isStackVariable(s->getPointerOperand()))
++			{
++				auto* def = _RDA.getDef(s);
++				if (def && !def->uses.empty())
++				{
++					return true;  // spilled and read back
++				}
++				continue;  // slot reservation (push ecx), value never read
++			}
++			return true;  // used directly
++		}
++	}
++	return false;
++}
++
++/**
++ * Parameters a function does not read itself but passes on unchanged to a
++ * function with known parameters (e.g. BaseSetLastNTError(status) only calls
++ * RtlNtStatusToDosError(status)). Such a parameter register is never loaded
++ * in the function, so collectDefArgs() does not see it. Here: for each call
++ * to a function whose parameters are known from type information, every
++ * register parameter of that call whose register is not written on any path
++ * from the function entry to the call is a parameter of the function.
++ */
++void ParamReturn::collectPassThroughArgs(DataFlowEntry* dataflow) const
++{
++	if (!dataflow->hasDefinition() || _lti == nullptr)
++	{
++		return;
++	}
++
++	auto* cc = _abi->getDefaultCallingConvention();
++	if (cc == nullptr || cc->getParamRegisters().empty())
++	{
++		return;
++	}
++	auto& gpRegs = cc->getParamRegisters();
++	// Microsoft x64: parameter N uses the N-th register slot whatever its
++	// type; elsewhere integer and floating point registers count separately.
++	bool positional = _config->getConfig().architecture.isX86_64()
++			&& _config->getConfig().fileFormat.isPe();
++
++	auto* f = dataflow->getFunction();
++	std::set<Value*> known(dataflow->args().begin(), dataflow->args().end());
++
++	for (auto& bb : *f)
++	for (auto& i : bb)
++	{
++		auto* call = dyn_cast<CallInst>(&i);
++		auto* cf = call ? call->getCalledFunction() : nullptr;
++		if (cf == nullptr || cf->isIntrinsic() || cf == f)
++		{
++			continue;
++		}
++		// getLlvmFunctionFree() creates a new free-standing function each
++		// time: ask once per callee name.
++		auto name = cf->getName().str();
++		auto cIt = _ltiFreeFunctions.find(name);
++		if (cIt == _ltiFreeFunctions.end())
++		{
++			cIt = _ltiFreeFunctions.emplace(
++					name, _lti->getLlvmFunctionFree(name)).first;
++		}
++		auto* ltiFnc = cIt->second;
++		if (ltiFnc == nullptr)
++		{
++			continue;
++		}
++
++		std::size_t argIdx = 0, gpIdx = 0;
++		for (auto& a : ltiFnc->args())
++		{
++			auto* t = a.getType();
++			std::size_t slot = positional ? argIdx : gpIdx;
++			++argIdx;
++			if (t->isFloatingPointTy() || t->isVectorTy())
++			{
++				continue;
++			}
++			++gpIdx;
++			if (slot >= gpRegs.size())
++			{
++				break;
++			}
++
++			auto* reg = _abi->getRegister(gpRegs[slot]);
++			if (reg == nullptr || known.count(reg)
++					|| isWrittenBefore(reg, call))
++			{
++				continue;
++			}
++			dataflow->addArg(reg);
++			known.insert(reg);
++			LOG << "\t" << f->getName().str() << ": pass-through parameter "
++					<< reg->getName().str() << " -> " << cf->getName().str()
++					<< std::endl;
++		}
++	}
++}
++
++/**
++ * @return @c true if register @a reg may hold another value than at the
++ * function entry when @a inst runs: it is stored to on some path from the
++ * entry, or a call on that path clobbered it (parameter registers are
++ * volatile in all supported calling conventions).
++ */
++bool ParamReturn::isWrittenBefore(GlobalVariable* reg, Instruction* inst) const
++{
++	auto clobbers = [reg](Instruction& i)
++	{
++		if (auto* s = dyn_cast<StoreInst>(&i))
++		{
++			return s->getPointerOperand() == reg;
++		}
++		if (auto* c = dyn_cast<CallInst>(&i))
++		{
++			auto* cf = c->getCalledFunction();
++			return cf == nullptr || !cf->isIntrinsic();
++		}
++		return false;
++	};
++
++	// The instruction's own block, before it.
++	auto* bb = inst->getParent();
++	for (auto& i : *bb)
++	{
++		if (&i == inst)
++		{
++			break;
++		}
++		if (clobbers(i))
++		{
++			return true;
++		}
++	}
++
++	// All blocks from which this block can be reached.
++	std::set<BasicBlock*> seen;
++	std::vector<BasicBlock*> work(pred_begin(bb), pred_end(bb));
++	while (!work.empty())
++	{
++		auto* p = work.back();
++		work.pop_back();
++		if (!seen.insert(p).second)
++		{
++			continue;
++		}
++		for (auto& i : *p)
++		{
++			if (clobbers(i))
++			{
++				return true;
++			}
++		}
++		work.insert(work.end(), pred_begin(p), pred_end(p));
++	}
++	return false;
++}
++
+ common::CallingConventionID ParamReturn::toCallConv(const std::string &cc) const
+ {
+ 	std::map<std::string, common::CallingConventionID> ccMap {
+@@ -195,7 +434,8 @@ void ParamReturn::collectExtraData(DataFlowEntry* dataflow) const
+ 	auto& config = _config->getConfig();
+ 	if (config.parameters.isSelectedDecodeOnly()) {
+ 		auto rdFnc = _config->getFunctionAddress(fnc);
+-		auto isDecoded = config.parameters.selectedRanges.contains(rdFnc);
++		auto isDecoded = config.parameters.selectedRanges.contains(rdFnc)
++				|| config.parameters.selectedDecodedCallees.count(rdFnc);
+ 		dataflow->setIsFullyDecoded(isDecoded);
+ 	}
+ 
+diff --git a/src/bin2llvmir/optimizations/provider_init/provider_init.cpp b/src/bin2llvmir/optimizations/provider_init/provider_init.cpp
+index 486d955..95c1568 100644
+--- a/src/bin2llvmir/optimizations/provider_init/provider_init.cpp
++++ b/src/bin2llvmir/optimizations/provider_init/provider_init.cpp
+@@ -398,6 +398,12 @@ bool ProviderInitialization::runOnModule(Module& m)
+ 			c->getConfig().parameters.getInputPdbFile(),
+ 			d
+ 	);
++	if (debug)
++	{
++		// For the back-end: field names and source types from the PDB.
++		c->getConfig().debugLayouts = debug->layouts;
++		c->getConfig().debugVarTypes = debug->varTypes;
++	}
+ 
+ 	auto* lti = LtiProvider::addLti(&m, c, typeConfig, f->getImage());
+ 
+diff --git a/src/debugformat/pdb.cpp b/src/debugformat/pdb.cpp
+index 2397f38..8ac4bef 100644
+--- a/src/debugformat/pdb.cpp
++++ b/src/debugformat/pdb.cpp
+@@ -6,6 +6,9 @@
+ 
+ #define LOG_ENABLED false
+ 
++#include <algorithm>
++#include <functional>
++
+ #include "retdec/debugformat/debugformat.h"
+ 
+ namespace retdec {
+@@ -69,6 +72,8 @@ void DebugFormat::loadPdbFunctions()
+ 	if (pdbFunctions == nullptr)
+ 		return;
+ 
++	buildPdbTypedefNames();
++
+ 	for (auto& f : *pdbFunctions)
+ 	{
+ 		if (f.second == nullptr)
+@@ -86,6 +91,29 @@ void DebugFormat::loadPdbFunctions()
+ 
+ 		fnc.setIsVariadic(pfnc->type_def->func_is_variadic);
+ 
++		// Calling convention recorded in the PDB. Only 32-bit x86 has several
++		// (cdecl stays the default); x64 has one, whatever the record says.
++		if (_inFile->getFileFormat()->isX86())
++		{
++			switch (pfnc->type_def->func_calltype)
++			{
++				case retdec::pdbparser::CV_CALL_NEAR_FAST:
++					fnc.callingConvention.setIsFastcall();
++					break;
++				case retdec::pdbparser::CV_CALL_THISCALL:
++					fnc.callingConvention.setIsThiscall();
++					break;
++				case retdec::pdbparser::CV_CALL_NEAR_STD:
++					fnc.callingConvention.setIsStdcall();
++					break;
++				case retdec::pdbparser::CV_CALL_NEAR_PASCAL:
++					fnc.callingConvention.setIsPascal();
++					break;
++				default:
++					break;
++			}
++		}
++
+ 		if (!pfnc->lines.empty())
+ 		{
+ 			fnc.setStartLine(pfnc->lines.front().line);
+@@ -97,25 +125,36 @@ void DebugFormat::loadPdbFunctions()
+ 			fnc.returnType = loadPdbType(pfnc->type_def->func_rettype_def);
+ 		}
+ 
+-		unsigned argCntr = 0;
+-		for (auto& a : pfnc->arguments)
++		// Stack storage is matched by its offset alone (relative to the stack
++		// pointer at function entry). Offsets from a base the PDB does not tie
++		// to the entry stack pointer (RBP/R13/EBX/VFRAME-relative) would match
++		// unrelated variables, so such variables keep name and type only.
++		auto toStorage = [](const retdec::pdbparser::PDBLocalVariable& v)
+ 		{
+-			retdec::common::Storage storage;
+-			if (a.location == retdec::pdbparser::PDBLVLOC_REGISTER) // in register
+-			{
+-				storage = retdec::common::Storage::inRegister(a.register_num);
+-			}
+-			else // in register-relative stack
++			switch (v.location)
+ 			{
+-				auto num = a.location == retdec::pdbparser::PDBLVLOC_BPREL32 ? 22 /*CV_REG_EBP*/ : a.register_num;
+-				storage = retdec::common::Storage::onStack(a.offset, num);
++				case retdec::pdbparser::PDBLVLOC_REGISTER:
++					return retdec::common::Storage::inRegister(v.register_num);
++				case retdec::pdbparser::PDBLVLOC_ENTRY_STACK:
++					return retdec::common::Storage::onStack(v.offset, v.register_num);
++				default:
++					return retdec::common::Storage::undefined();
+ 			}
++		};
++
++		unsigned argCntr = 0;
++		for (auto& a : pfnc->arguments)
++		{
++			retdec::common::Storage storage = toStorage(a);
+ 
+ 			std::string n = a.name;
+ 			std::string name = n.empty() ? std::string("arg") + std::to_string(argCntr) : n;
+ 			retdec::common::Object newArg(name, storage);
+ 			newArg.type = loadPdbType(a.type_def);
+ 			fnc.parameters.push_back(newArg);
++			auto vt = describePdbVarType(a.type_def);
++			if (!vt.typeName.empty())
++				varTypes[pfnc->address][name] = vt;
+ 			++argCntr;
+ 		}
+ 
+@@ -127,20 +166,14 @@ void DebugFormat::loadPdbFunctions()
+ 				continue;
+ 			}
+ 
+-			retdec::common::Storage storage;
+-			if (lv.location == retdec::pdbparser::PDBLVLOC_REGISTER) // in register
+-			{
+-				storage = retdec::common::Storage::inRegister(lv.register_num);
+-			}
+-			else  // in register-relative stack
+-			{
+-				auto num = lv.location == retdec::pdbparser::PDBLVLOC_BPREL32 ? 22 /*CV_REG_EBP*/ : lv.register_num;
+-				storage = retdec::common::Storage::onStack(lv.offset, num);
+-			}
++			retdec::common::Storage storage = toStorage(lv);
+ 
+ 			retdec::common::Object newLocalVar(name, storage);
+ 			newLocalVar.type = loadPdbType(lv.type_def);
+ 			fnc.locals.insert(newLocalVar);
++			auto vt = describePdbVarType(lv.type_def);
++			if (!vt.typeName.empty())
++				varTypes[pfnc->address].emplace(name, vt);
+ 		}
+ 
+ 		fnc.setIsFromDebug(true);
+@@ -148,6 +181,417 @@ void DebugFormat::loadPdbFunctions()
+ 	}
+ }
+ 
++namespace {
++
++using namespace retdec::pdbparser;
++
++/// Name of a structure, class, union or enumeration, else empty.
++std::string pdbTypeName(PDBTypeDef* t)
++{
++	if (t == nullptr)
++		return std::string();
++	switch (t->type_class)
++	{
++		case PDBTYPE_STRUCT:
++			return static_cast<PDBTypeStruct*>(t)->struct_name;
++		case PDBTYPE_CLASS:
++		{
++			auto* n = static_cast<PDBTypeClass*>(t)->class_name;
++			return n ? n : "";
++		}
++		case PDBTYPE_UNION:
++		{
++			auto* n = static_cast<PDBTypeUnion*>(t)->union_name;
++			return n ? n : "";
++		}
++		case PDBTYPE_ENUM:
++		{
++			auto* n = static_cast<PDBTypeEnum*>(t)->enum_name;
++			return n ? n : "";
++		}
++		default:
++			return std::string();
++	}
++}
++
++bool isPdbRecord(PDBTypeDef* t)
++{
++	return t && (t->type_class == PDBTYPE_STRUCT
++			|| t->type_class == PDBTYPE_CLASS
++			|| t->type_class == PDBTYPE_UNION);
++}
++
++/// Names the compiler gives to unnamed types; they mean nothing to a reader.
++bool isAnonymousName(const std::string& n)
++{
++	return n.empty()
++			|| n.find("<unnamed-") != std::string::npos
++			|| n.find("<anonymous-") != std::string::npos
++			|| n.find("__unnamed") != std::string::npos
++			|| n.compare(0, 12, "anon_struct_") == 0;
++}
++
++PDBTypeDef* stripConst(PDBTypeDef* t)
++{
++	for (unsigned i = 0; t && t->type_class == PDBTYPE_CONST && i < 8; ++i)
++		t = static_cast<PDBTypeConst*>(t)->const_utype_def;
++	return t;
++}
++
++} // anonymous namespace
++
++/**
++ * Full definition of a forward-declared structure/class/union/enum (looked up
++ * by its name); the type itself if it is already defined or has no name.
++ */
++retdec::pdbparser::PDBTypeDef* DebugFormat::resolvePdbForward(
++		retdec::pdbparser::PDBTypeDef* type)
++{
++	type = stripConst(type);
++	if (type == nullptr || type->is_fully_defined())
++		return type;
++	if (!isPdbRecord(type) && type->type_class != PDBTYPE_ENUM)
++		return type;
++
++	std::string name = pdbTypeName(type);
++	if (name.empty())
++		return type;
++	auto* ts = _pdbFile->get_types_container();
++	auto it = ts->types_byname.find(name);
++	return it != ts->types_byname.end() && it->second ? it->second : type;
++}
++
++/**
++ * Appends fields of @a type (members of its base classes included) to @a out.
++ * Members that are structures themselves are expanded too, so a field nested
++ * a few levels deep is found by its offset from the outer type.
++ */
++void DebugFormat::flattenPdbFields(
++		retdec::pdbparser::PDBTypeDef* type,
++		std::uint64_t base,
++		const std::string& prefix,
++		unsigned depth,
++		std::vector<retdec::common::DebugField>& out)
++{
++	type = resolvePdbForward(type);
++	if (!isPdbRecord(type) || depth > 8)
++		return;
++
++	auto* ts = _pdbFile->get_types_container();
++	unsigned ptrSize = _inFile->getFileFormat()->getBytesPerWord();
++	if (ptrSize == 0)
++		ptrSize = 4;
++
++	auto memberType = [ts](const PDBTypeFieldMember* m)
++	{
++		return m->type_def ? m->type_def : ts->get_type_by_index(m->type_index);
++	};
++
++	std::function<std::uint64_t(PDBTypeDef*)> sizeOf;
++	sizeOf = [&](PDBTypeDef* t) -> std::uint64_t
++	{
++		t = stripConst(t);
++		if (t == nullptr)
++			return 0;
++		switch (t->type_class)
++		{
++			case PDBTYPE_POINTER:
++				return ptrSize;
++			case PDBTYPE_BASE:
++			{
++				auto* b = static_cast<PDBTypeBase*>(t);
++				return b->is_pointer ? ptrSize : b->size_bits / 8;
++			}
++			case PDBTYPE_ENUM:
++			{
++				auto* e = resolvePdbForward(t);
++				return e && e->size_bytes > 0 ? e->size_bytes : 4;
++			}
++			case PDBTYPE_STRUCT:
++			case PDBTYPE_CLASS:
++			case PDBTYPE_UNION:
++			{
++				auto* d = resolvePdbForward(t);
++				return d && d->size_bytes > 0 ? d->size_bytes : 0;
++			}
++			default:
++				return t->size_bytes > 0 ? t->size_bytes : 0;
++		}
++	};
++
++	std::vector<PDBTypeFieldMember*>* members = nullptr;
++	std::vector<PDBTypeFieldMember*>* bases = nullptr;
++	switch (type->type_class)
++	{
++		case PDBTYPE_STRUCT:
++			members = &static_cast<PDBTypeStruct*>(type)->struct_members;
++			bases = &static_cast<PDBTypeStruct*>(type)->struct_bases;
++			break;
++		case PDBTYPE_CLASS:
++			members = &static_cast<PDBTypeClass*>(type)->class_members;
++			bases = &static_cast<PDBTypeClass*>(type)->class_bases;
++			break;
++		case PDBTYPE_UNION:
++			members = &static_cast<PDBTypeUnion*>(type)->union_members;
++			break;
++		default:
++			return;
++	}
++
++	// Members of (non-virtual) base classes are accessed as if they were
++	// declared in the derived class.
++	if (bases)
++	{
++		for (auto* b : *bases)
++		{
++			if (b == nullptr || b->offset < 0)
++				continue;
++			flattenPdbFields(memberType(b), base + b->offset, prefix, depth + 1, out);
++		}
++	}
++
++	for (auto* m : *members)
++	{
++		if (m == nullptr || m->name == nullptr || m->offset < 0)
++			continue;
++
++		PDBTypeDef* mt = stripConst(memberType(m));
++		std::string name = m->name;
++		bool anonymous = isAnonymousName(name);
++
++		retdec::common::DebugField f;
++		f.offset = base + m->offset;
++		f.size = sizeOf(mt);
++		f.path = prefix + name;
++
++		auto pointeeName = [this, &sizeOf, ptrSize](PDBTypeDef* t) -> std::string
++		{
++			t = stripConst(t);
++			if (t && isPdbRecord(resolvePdbForward(t)) && sizeOf(t) == ptrSize)
++			{
++				// A wrapper of one pointer (unique_ptr, ComPtr, ...). Records
++				// cannot contain themselves, so this recursion ends.
++				std::vector<retdec::common::DebugField> inner;
++				flattenPdbFields(t, 0, std::string(), 0, inner);
++				for (auto& f : inner)
++				{
++					if (f.offset == 0 && f.size == ptrSize && !f.pointee.empty())
++						return f.pointee;
++				}
++				return std::string();
++			}
++			if (!t || t->type_class != PDBTYPE_POINTER)
++				return std::string();
++			auto* pt = resolvePdbForward(
++					static_cast<PDBTypePointer*>(t)->ptr_utype_def);
++			std::string n = pdbTypeName(pt);
++			return isPdbRecord(pt) && !isAnonymousName(n) ? n : std::string();
++		};
++		f.pointee = pointeeName(mt);
++		if (mt && mt->type_class == PDBTYPE_ARRAY)
++		{
++			auto* et = static_cast<PDBTypeArray*>(mt)->array_elemtype_def;
++			if (et == nullptr)
++				et = ts->get_type_by_index(static_cast<PDBTypeArray*>(mt)->array_elemtype_index);
++			f.elemSize = sizeOf(et);
++			f.elemPointee = pointeeName(et);
++			if (f.elemSize && f.size == 0)
++				f.size = f.elemSize * static_cast<PDBTypeArray*>(mt)->array_count;
++		}
++
++		// Members of unnamed structures/unions are reached directly.
++		if (!anonymous)
++			out.push_back(f);
++
++		if (isPdbRecord(resolvePdbForward(mt)) && depth < 3)
++		{
++			flattenPdbFields(
++					mt,
++					base + m->offset,
++					anonymous ? prefix : prefix + name + ".",
++					depth + 1,
++					out);
++		}
++	}
++}
++
++/**
++ * Builds the flattened layout of @a type (and of the types its pointer fields
++ * point to, two levels deep) unless it is already known.
++ */
++void DebugFormat::addPdbLayout(retdec::pdbparser::PDBTypeDef* type)
++{
++	std::vector<std::pair<PDBTypeDef*, unsigned>> work{{type, 0}};
++	while (!work.empty())
++	{
++		auto item = work.back();
++		work.pop_back();
++
++		PDBTypeDef* t = resolvePdbForward(item.first);
++		if (!isPdbRecord(t))
++			continue;
++		std::string name = pdbTypeName(t);
++		if (isAnonymousName(name) || layouts.count(name))
++			continue;
++
++		std::vector<retdec::common::DebugField> fields;
++		flattenPdbFields(t, 0, std::string(), 0, fields);
++		std::stable_sort(fields.begin(), fields.end(),
++				[](const retdec::common::DebugField& a,
++						const retdec::common::DebugField& b)
++				{ return a.offset < b.offset; });
++
++		if (item.second < 2)
++		{
++			auto* ts = _pdbFile->get_types_container();
++			for (auto& f : fields)
++			{
++				for (auto* p : {&f.pointee, &f.elemPointee})
++				{
++					if (p->empty() || layouts.count(*p))
++						continue;
++					auto it = ts->types_byname.find(*p);
++					if (it != ts->types_byname.end() && it->second)
++						work.push_back({it->second, item.second + 1});
++				}
++			}
++		}
++
++		layouts.emplace(name, std::move(fields));
++	}
++}
++
++/**
++ * The source-level type name of a variable when it is a named type or
++ * a pointer to one; for pointers to structures/classes also builds their
++ * layout.
++ */
++retdec::common::DebugVarType DebugFormat::describePdbVarType(
++		retdec::pdbparser::PDBTypeDef* type)
++{
++	retdec::common::DebugVarType ret;
++	PDBTypeDef* target = nullptr;
++	unsigned level = 0;
++	std::string spelling = spellPdbType(type, &target, &level);
++	if (spelling.empty())
++		return ret;
++
++	auto td = _typedefFor.find(spelling);
++	ret.typeName = td != _typedefFor.end() ? td->second : spelling;
++	ret.pointerLevel = level;
++	if (level == 1 && isPdbRecord(target))
++	{
++		ret.pointee = pdbTypeName(target);
++		addPdbLayout(target);
++	}
++	return ret;
++}
++
++/**
++ * Spelling of a named structure/class/union/enum type or a pointer to one
++ * ("_FOO", "HWND__ *", "cosmos::Engine **"); empty for other types.
++ */
++std::string DebugFormat::spellPdbType(
++		retdec::pdbparser::PDBTypeDef* type,
++		retdec::pdbparser::PDBTypeDef** target,
++		unsigned* pointerLevel)
++{
++	PDBTypeDef* t = stripConst(type);
++	std::string stars;
++	for (unsigned i = 0; t && t->type_class == PDBTYPE_POINTER && i < 4; ++i)
++	{
++		stars += "*";
++		t = stripConst(static_cast<PDBTypePointer*>(t)->ptr_utype_def);
++	}
++	t = resolvePdbForward(t);
++
++	std::string name = pdbTypeName(t);
++	if (isAnonymousName(name))
++		return std::string();
++
++	if (target)
++		*target = t;
++	if (pointerLevel)
++		*pointerLevel = static_cast<unsigned>(stars.size());
++	return stars.empty() ? name : name + " " + stars;
++}
++
++/**
++ * Finds the typedef names (S_UDT records) the source most likely used for
++ * structures/enums and pointers to them: HWND for "HWND__ *", LIST_ENTRY for
++ * "_LIST_ENTRY", PLIST_ENTRY for "_LIST_ENTRY *". A spelling with several
++ * typedefs and no clear choice keeps its own name.
++ */
++void DebugFormat::buildPdbTypedefNames()
++{
++	_typedefFor.clear();
++	auto* ts = _pdbFile->get_types_container();
++
++	std::map<std::string, std::vector<std::string>> candidates;
++	for (auto& td : ts->typedefs_byname)
++	{
++		if (td.second == nullptr || isAnonymousName(td.first))
++			continue;
++		std::string spelling = spellPdbType(td.second);
++		if (spelling.empty() || spelling == td.first)
++			continue;
++		candidates[spelling].push_back(td.first);
++	}
++
++	auto stripTag = [](std::string n)
++	{
++		while (!n.empty() && n[0] == '_')
++			n.erase(0, 1);
++		if (n.compare(0, 3, "tag") == 0 && n.size() > 3)
++			n.erase(0, 3);
++		return n;
++	};
++
++	// Plain types first: pointer typedefs are chosen by them.
++	for (auto& c : candidates)
++	{
++		if (c.first.back() == '*')
++			continue;
++		if (c.second.size() == 1)
++		{
++			_typedefFor[c.first] = c.second.front();
++			continue;
++		}
++		std::string bare = stripTag(c.first);
++		for (auto& n : c.second)
++		{
++			if (n == bare)
++				_typedefFor[c.first] = n;
++		}
++	}
++	for (auto& c : candidates)
++	{
++		if (c.first.back() != '*')
++			continue;
++		if (c.second.size() == 1)
++		{
++			_typedefFor[c.first] = c.second.front();
++			continue;
++		}
++		std::string base = c.first.substr(0, c.first.find(' '));
++		auto plain = _typedefFor.find(base);
++		std::string plainName = plain != _typedefFor.end()
++				? plain->second : stripTag(base);
++		bool single = c.first.size() - base.size() == 2;  // " *"
++		for (const char* prefix : {"P", "LP"})
++		{
++			if (!single)
++				break;
++			std::string want = prefix + plainName;
++			if (std::find(c.second.begin(), c.second.end(), want) != c.second.end())
++			{
++				_typedefFor[c.first] = want;
++				break;
++			}
++		}
++	}
++}
++
+ /**
+  * Convert PDB type representation into common type representation.
+  * @param type PDB type.
+diff --git a/src/fileformat/CMakeLists.txt b/src/fileformat/CMakeLists.txt
+index 8e6e9d4..2c1b639 100644
+--- a/src/fileformat/CMakeLists.txt
++++ b/src/fileformat/CMakeLists.txt
+@@ -3,7 +3,10 @@ if(WIN32)
+ 	set(OPENSSL_USE_STATIC_LIBS TRUE)
+ 	set(OPENSSL_MSVC_STATIC_RT ${RETDEC_MSVC_STATIC_RUNTIME})
+ endif()
+-find_package(OpenSSL 1.0.1 REQUIRED)
++find_package(OpenSSL 1.0.1)
++if(NOT OPENSSL_FOUND AND NOT WIN32)
++	message(FATAL_ERROR "RetDec needs OpenSSL on this platform")
++endif()
+ 
+ add_library(fileformat STATIC
+ 	utils/format_detection.cpp
+@@ -100,16 +103,29 @@ target_link_libraries(fileformat
+ 	PRIVATE
+ 		retdec::deps::tlsh
+ 		retdec::deps::stb
+-		retdec::deps::authenticode
+-		OpenSSL::Crypto
+ )
+ 
+-# Needed when OpenSSL is linked statically on Windows.
+-if(WIN32)
++if(OPENSSL_FOUND)
++	target_compile_definitions(fileformat PRIVATE RETDEC_HAVE_OPENSSL)
++	target_link_libraries(fileformat
++		PRIVATE
++			retdec::deps::authenticode
++			OpenSSL::Crypto
++	)
++	# Needed when OpenSSL is linked statically on Windows.
++	if(WIN32)
++		target_link_libraries(fileformat
++			PRIVATE
++				Crypt32
++				ws2_32
++		)
++	endif()
++else()
++	# Without OpenSSL: hashes come from Windows CNG, Authenticode signatures are skipped.
++	message(STATUS "fileformat: OpenSSL not found, building without Authenticode parsing")
+ 	target_link_libraries(fileformat
+ 		PRIVATE
+-			Crypt32
+-			ws2_32
++			bcrypt
+ 	)
+ endif()
+ 
+diff --git a/src/fileformat/file_format/pe/pe_format.cpp b/src/fileformat/file_format/pe/pe_format.cpp
+index 2eca07f..1336c26 100644
+--- a/src/fileformat/file_format/pe/pe_format.cpp
++++ b/src/fileformat/file_format/pe/pe_format.cpp
+@@ -19,7 +19,9 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++#ifdef RETDEC_HAVE_OPENSSL
+ #include <authenticode-parser/authenticode.h>
++#endif
+ #include "retdec/fileformat/types/certificate_table/certificate.h"
+ #include "retdec/fileformat/types/certificate_table/certificate_table.h"
+ #include "retdec/utils/container.h"
+@@ -1816,6 +1818,7 @@ void PeFormat::loadResources()
+ 	}
+ }
+ 
++#ifdef RETDEC_HAVE_OPENSSL
+ static std::string time_to_string(std::time_t time)
+ {
+ 	std::tm* tm = std::gmtime(&time);
+@@ -2010,6 +2013,7 @@ static std::vector<DigitalSignature> authenticodeToSignatures(AuthenticodeArray*
+ 
+ 	return result;
+ }
++#endif // RETDEC_HAVE_OPENSSL
+ 
+ /**
+  * Load certificates.
+@@ -2030,10 +2034,15 @@ void PeFormat::loadCertificates()
+ 
+ 	std::vector<Section*> sections = getSections();
+ 
++#ifdef RETDEC_HAVE_OPENSSL
+ 	initialize_authenticode_parser();
+ 	AuthenticodeArray* auth = parse_authenticode(this->getBytesData(), this->getFileLength());
+ 	std::vector<DigitalSignature> sigs = authenticodeToSignatures(auth, this);
+ 	authenticode_array_free(auth);
++#else
++	// Built without OpenSSL: signatures are not parsed (not needed for decompilation).
++	std::vector<DigitalSignature> sigs;
++#endif
+ 
+ 	this->certificateTable = new CertificateTable(sigs);
+ 
+diff --git a/src/fileformat/types/certificate_table/certificate.cpp b/src/fileformat/types/certificate_table/certificate.cpp
+index 74dcf59..992a620 100644
+--- a/src/fileformat/types/certificate_table/certificate.cpp
++++ b/src/fileformat/types/certificate_table/certificate.cpp
+@@ -7,9 +7,6 @@
+ #include <unordered_map>
+ #include <vector>
+ 
+-#include <openssl/pem.h>
+-#include <openssl/x509.h>
+-
+ #include "retdec/utils/conversion.h"
+ #include "retdec/fileformat/types/certificate_table/certificate.h"
+ #include "retdec/fileformat/utils/conversions.h"
+diff --git a/src/fileformat/utils/crypto.cpp b/src/fileformat/utils/crypto.cpp
+index 33ea6e3..5eddfdf 100644
+--- a/src/fileformat/utils/crypto.cpp
++++ b/src/fileformat/utils/crypto.cpp
+@@ -4,17 +4,81 @@
+  * @copyright (c) 2020 Avast Software, licensed under the MIT license
+  */
+ 
++#include <algorithm>
+ #include <climits>
+ #include <cmath>
++#include <cstdint>
+ #include <vector>
+ 
++#ifdef RETDEC_HAVE_OPENSSL
+ #include <openssl/md5.h>
+ #include <openssl/sha.h>
++#elif defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <bcrypt.h>
++#else
++#error "RetDec needs OpenSSL on this platform"
++#endif
+ 
+ #include "retdec/fileformat/utils/crypto.h"
+ #include "retdec/utils/conversion.h"
+ #include "retdec/utils/crc32.h"
+ 
++#ifndef RETDEC_HAVE_OPENSSL
++namespace {
++
++constexpr std::size_t MD5_DIGEST_LENGTH = 16;
++constexpr std::size_t SHA_DIGEST_LENGTH = 20;
++constexpr std::size_t SHA256_DIGEST_LENGTH = 32;
++
++/**
++ * Hash @a data with a Windows CNG algorithm (BCRYPT_MD5_ALGORITHM, ...).
++ * The digest is left zeroed if CNG fails.
++ */
++void cngHash(LPCWSTR algorithm, const unsigned char *data, std::uint64_t length, unsigned char *digest, std::size_t digestLength)
++{
++	BCRYPT_ALG_HANDLE alg = nullptr;
++	BCRYPT_HASH_HANDLE hash = nullptr;
++	if (BCryptOpenAlgorithmProvider(&alg, algorithm, nullptr, 0) < 0)
++		return;
++	if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) >= 0)
++	{
++		// BCryptHashData takes a 32-bit length, feed big inputs in chunks.
++		const std::uint64_t chunk = 0x40000000;
++		bool ok = true;
++		for (std::uint64_t done = 0; ok && done < length; done += chunk)
++		{
++			ULONG part = static_cast<ULONG>(std::min(chunk, length - done));
++			ok = BCryptHashData(hash, const_cast<PUCHAR>(data + done), part, 0) >= 0;
++		}
++		if (ok)
++			BCryptFinishHash(hash, digest, static_cast<ULONG>(digestLength), 0);
++		BCryptDestroyHash(hash);
++	}
++	BCryptCloseAlgorithmProvider(alg, 0);
++}
++
++void MD5(const unsigned char *data, std::uint64_t length, unsigned char *digest)
++{
++	cngHash(BCRYPT_MD5_ALGORITHM, data, length, digest, MD5_DIGEST_LENGTH);
++}
++
++void SHA1(const unsigned char *data, std::uint64_t length, unsigned char *digest)
++{
++	cngHash(BCRYPT_SHA1_ALGORITHM, data, length, digest, SHA_DIGEST_LENGTH);
++}
++
++void SHA256(const unsigned char *data, std::uint64_t length, unsigned char *digest)
++{
++	cngHash(BCRYPT_SHA256_ALGORITHM, data, length, digest, SHA256_DIGEST_LENGTH);
++}
++
++} // anonymous namespace
++#endif // !RETDEC_HAVE_OPENSSL
++
+ namespace retdec {
+ namespace fileformat {
+ 
+diff --git a/src/llvmir2hll/CMakeLists.txt b/src/llvmir2hll/CMakeLists.txt
+index 07df10c..a4c2768 100644
+--- a/src/llvmir2hll/CMakeLists.txt
++++ b/src/llvmir2hll/CMakeLists.txt
+@@ -47,6 +47,7 @@ add_library(llvmir2hll STATIC
+ 	hll/compound_op_manager.cpp
+ 	hll/compound_op_managers/c_compound_op_manager.cpp
+ 	hll/compound_op_managers/no_compound_op_manager.cpp
++	hll/debug_field_namer.cpp
+ 	hll/hll_writer.cpp
+ 	hll/hll_writers/c_hll_writer.cpp
+ 	hll/output_manager.cpp
+diff --git a/src/llvmir2hll/hll/debug_field_namer.cpp b/src/llvmir2hll/hll/debug_field_namer.cpp
+new file mode 100644
+index 0000000..f0e7ae0
+--- /dev/null
++++ b/src/llvmir2hll/hll/debug_field_namer.cpp
+@@ -0,0 +1,585 @@
++/**
++* @file src/llvmir2hll/hll/debug_field_namer.cpp
++* @brief Implementation of DebugFieldNamer.
++*/
++
++#include <algorithm>
++
++#include "retdec/llvmir2hll/hll/debug_field_namer.h"
++#include "retdec/llvmir2hll/ir/add_op_expr.h"
++#include "retdec/llvmir2hll/ir/array_type.h"
++#include "retdec/llvmir2hll/ir/assign_stmt.h"
++#include "retdec/llvmir2hll/ir/bit_shl_op_expr.h"
++#include "retdec/llvmir2hll/ir/mul_op_expr.h"
++#include "retdec/llvmir2hll/ir/cast_expr.h"
++#include "retdec/llvmir2hll/ir/const_int.h"
++#include "retdec/llvmir2hll/ir/deref_op_expr.h"
++#include "retdec/llvmir2hll/ir/float_type.h"
++#include "retdec/llvmir2hll/ir/function.h"
++#include "retdec/llvmir2hll/ir/int_type.h"
++#include "retdec/llvmir2hll/ir/pointer_type.h"
++#include "retdec/llvmir2hll/ir/statement.h"
++#include "retdec/llvmir2hll/ir/sub_op_expr.h"
++#include "retdec/llvmir2hll/ir/var_def_stmt.h"
++#include "retdec/llvmir2hll/ir/variable.h"
++#include "retdec/llvmir2hll/support/visitors/ordered_all_visitor.h"
++
++namespace retdec {
++namespace llvmir2hll {
++
++namespace {
++
++/// Collects all assignments to variables in a function body.
++class AssignmentCollector: private OrderedAllVisitor
++{
++public:
++	std::map<ShPtr<Variable>, unsigned> counts;
++	std::map<ShPtr<Variable>, ShPtr<Expression>> sources;
++
++	void run(ShPtr<Function> func)
++	{
++		if (func->getBody())
++			visitStmt(func->getBody());
++	}
++
++private:
++	using OrderedAllVisitor::visit;
++
++	void note(ShPtr<Variable> var, ShPtr<Expression> src)
++	{
++		if (!var)
++			return;
++		++counts[var];
++		if (src)
++			sources[var] = src;
++	}
++
++	virtual void visit(ShPtr<AssignStmt> stmt) override
++	{
++		if (auto var = cast<Variable>(stmt->getLhs()))
++			note(var, stmt->getRhs());
++		OrderedAllVisitor::visit(stmt);
++	}
++
++	virtual void visit(ShPtr<VarDefStmt> stmt) override
++	{
++		if (stmt->getInitializer())
++			note(stmt->getVar(), stmt->getInitializer());
++		OrderedAllVisitor::visit(stmt);
++	}
++};
++
++ShPtr<Expression> skipCasts(ShPtr<Expression> e)
++{
++	for (unsigned i = 0; i < 16; ++i)
++	{
++		auto c = cast<CastExpr>(e);
++		if (!c)
++			break;
++		e = c->getOperand();
++	}
++	return e;
++}
++
++std::uint64_t typeSize(ShPtr<Type> t, unsigned ptrSize);
++
++bool constValue(ShPtr<Expression> e, std::int64_t& v)
++{
++	auto ci = cast<ConstInt>(skipCasts(e));
++	if (!ci || ci->getValue().getMinSignedBits() > 63)
++		return false;
++	v = ci->getValue().getSExtValue();
++	return true;
++}
++
++/// An address split into its parts: base + offset + index * scale.
++struct AddressParts
++{
++	ShPtr<Expression> base;
++	std::int64_t offset = 0;
++	ShPtr<Expression> index;
++	std::int64_t scale = 0;
++};
++
++/// Collects the terms of an address computation (additions, subtractions of
++/// constants, multiplications/shifts by a constant). A pointer-typed addition
++/// is scaled by the size of the pointed-to element.
++bool collectTerms(
++		ShPtr<Expression> e,
++		std::int64_t scale,
++		unsigned ptrSize,
++		AddressParts& parts,
++		unsigned depth)
++{
++	if (depth > 12)
++		return false;
++	e = skipCasts(e);
++
++	std::int64_t c = 0;
++	if (constValue(e, c))
++	{
++		parts.offset += scale * c;
++		return true;
++	}
++	if (auto add = cast<AddOpExpr>(e))
++	{
++		auto lhs = add->getFirstOperand();
++		auto rhs = add->getSecondOperand();
++		if (auto pt = cast<PointerType>(add->getType()))
++		{
++			// The pointer operand is not scaled, the other one is.
++			if (!isa<PointerType>(lhs->getType()))
++				std::swap(lhs, rhs);
++			auto elem = static_cast<std::int64_t>(typeSize(pt->getContainedType(), ptrSize));
++			if (elem == 0)
++				return false;
++			return collectTerms(lhs, scale, ptrSize, parts, depth + 1)
++					&& collectTerms(rhs, scale * elem, ptrSize, parts, depth + 1);
++		}
++		return collectTerms(lhs, scale, ptrSize, parts, depth + 1)
++				&& collectTerms(rhs, scale, ptrSize, parts, depth + 1);
++	}
++	if (auto sub = cast<SubOpExpr>(e))
++	{
++		if (!constValue(sub->getSecondOperand(), c))
++			return false;
++		parts.offset -= scale * c;
++		return collectTerms(sub->getFirstOperand(), scale, ptrSize, parts, depth + 1);
++	}
++
++	ShPtr<Expression> index;
++	std::int64_t factor = 0;
++	if (auto mul = cast<MulOpExpr>(e))
++	{
++		if (constValue(mul->getSecondOperand(), factor))
++			index = mul->getFirstOperand();
++		else if (constValue(mul->getFirstOperand(), factor))
++			index = mul->getSecondOperand();
++	}
++	else if (auto shl = cast<BitShlOpExpr>(e))
++	{
++		if (constValue(shl->getSecondOperand(), factor) && factor >= 0 && factor < 16)
++		{
++			index = shl->getFirstOperand();
++			factor = std::int64_t(1) << factor;
++		}
++	}
++	if (index)
++	{
++		if (parts.index || factor <= 0)
++			return false;
++		parts.index = skipCasts(index);
++		parts.scale = scale * factor;
++		return true;
++	}
++
++	if (parts.base)
++		return false;
++	parts.base = e;
++	return true;
++}
++
++bool splitAddress(ShPtr<Expression> e, unsigned ptrSize, AddressParts& parts)
++{
++	parts = AddressParts();
++	return collectTerms(e, 1, ptrSize, parts, 0)
++			&& parts.base && parts.offset >= 0;
++}
++
++std::uint64_t typeSize(ShPtr<Type> t, unsigned ptrSize)
++{
++	if (auto it = cast<IntType>(t))
++		return it->getSize() == 1 ? 1 : it->getSize() / 8;
++	if (auto ft = cast<FloatType>(t))
++		return ft->getSize() / 8;
++	if (isa<PointerType>(t))
++		return ptrSize;
++	return 0;
++}
++
++std::size_t pathDepth(const std::string& p)
++{
++	return std::count(p.begin(), p.end(), '.');
++}
++
++} // anonymous namespace
++
++DebugFieldNamer::DebugFieldNamer(
++		const common::DebugLayouts& l,
++		const common::DebugVarTypes& v,
++		unsigned ptrSize)
++		: layouts(l), varTypes(v), pointerSize(ptrSize ? ptrSize : 4)
++{
++}
++
++void DebugFieldNamer::startFunction(ShPtr<Function> func)
++{
++	endFunction();
++
++	auto it = varTypes.find(func->getStartAddress());
++	if (it == varTypes.end())
++		return;
++	funcVars = &it->second;
++
++	for (const auto& p : func->getParams())
++		params[p] = true;
++
++	AssignmentCollector c;
++	c.run(func);
++	assignCount = std::move(c.counts);
++	for (auto& s : c.sources)
++	{
++		if (assignCount[s.first] == 1)
++			singleSource[s.first] = s.second;
++	}
++}
++
++void DebugFieldNamer::endFunction()
++{
++	funcVars = nullptr;
++	singleSource.clear();
++	assignCount.clear();
++	params.clear();
++}
++
++std::uint64_t DebugFieldNamer::sizeOfType(ShPtr<Type> type) const
++{
++	return typeSize(type, pointerSize);
++}
++
++/**
++* Finds the field of @a type at @a offset best matching an access of
++* @a accessSize bytes: one of the same size (the most nested one), else the
++* smallest one that covers the access, else an element of an array field.
++*/
++bool DebugFieldNamer::findField(
++		const std::string& type,
++		std::uint64_t offset,
++		std::uint64_t accessSize,
++		bool preferOuter,
++		FieldHit& hit) const
++{
++	auto lit = layouts.find(type);
++	if (lit == layouts.end())
++		return false;
++	const auto& fields = lit->second;
++
++	auto first = std::lower_bound(fields.begin(), fields.end(), offset,
++			[](const common::DebugField& f, std::uint64_t o)
++			{ return f.offset < o; });
++
++	if (preferOuter)
++	{
++		// The address of a field: the outermost field starting there.
++		const common::DebugField* outer = nullptr;
++		for (auto i = first; i != fields.end() && i->offset == offset; ++i)
++		{
++			if (!outer || pathDepth(i->path) < pathDepth(outer->path))
++				outer = &*i;
++		}
++		if (outer)
++		{
++			hit.path = outer->path;
++			hit.size = outer->size;
++			hit.pointee = outer->pointee;
++			return true;
++		}
++	}
++
++	const common::DebugField* best = nullptr;
++	for (auto i = first; i != fields.end() && i->offset == offset; ++i)
++	{
++		const auto& f = *i;
++		if (accessSize && f.size == accessSize)
++		{
++			// The outermost one: "prepared", not "prepared._Storage._Value".
++			if (!best || best->size != accessSize
++					|| pathDepth(f.path) < pathDepth(best->path))
++				best = &f;
++		}
++		else if (!best || best->size != accessSize)
++		{
++			bool covers = f.size == 0 || accessSize == 0 || f.size >= accessSize;
++			if (covers && (!best || (f.size && f.size < best->size)))
++				best = &f;
++		}
++	}
++	if (best && (best->size == 0 || accessSize == 0 || best->size >= accessSize))
++	{
++		hit.path = best->path;
++		hit.size = best->size;
++		hit.pointee = best->pointee;
++		// A wrapper of a pointer (unique_ptr, ...) points where the pointer
++		// inside it does.
++		for (auto i = first; hit.pointee.empty() && i != fields.end()
++				&& i->offset == offset; ++i)
++		{
++			if (i->size == best->size && !i->pointee.empty()
++					&& i->path.compare(0, best->path.size(), best->path) == 0)
++				hit.pointee = i->pointee;
++		}
++		if (best->elemSize && best->size != accessSize
++				&& (accessSize == 0 || accessSize <= best->elemSize))
++		{
++			// The first element of an array member.
++			hit.path += "[0]";
++			hit.size = best->elemSize;
++			hit.pointee = best->elemPointee;
++		}
++		return true;
++	}
++
++	// An element of an array member.
++	for (auto i = fields.begin(); i != first; ++i)
++	{
++		const auto& f = *i;
++		if (f.elemSize == 0 || offset >= f.offset + f.size)
++			continue;
++		std::uint64_t rel = offset - f.offset;
++		if (rel % f.elemSize != 0
++				|| (accessSize && accessSize > f.elemSize))
++			continue;
++		hit.path = f.path + "[" + std::to_string(rel / f.elemSize) + "]";
++		hit.size = f.elemSize;
++		hit.pointee = f.elemPointee;
++		return true;
++	}
++	return false;
++}
++
++/**
++* Finds an array field of @a type starting at @a offset whose elements are
++* @a elemSize bytes long (for an access with a variable index).
++*/
++bool DebugFieldNamer::findArrayField(
++		const std::string& type,
++		std::uint64_t offset,
++		std::uint64_t elemSize,
++		FieldHit& hit) const
++{
++	auto lit = layouts.find(type);
++	if (lit == layouts.end() || elemSize == 0)
++		return false;
++	for (const auto& f : lit->second)
++	{
++		if (f.offset == offset && f.elemSize == elemSize)
++		{
++			hit.path = f.path;
++			hit.size = f.elemSize;
++			hit.pointee = f.elemPointee;
++			return true;
++		}
++	}
++	return false;
++}
++
++/**
++* Follows copies (variables assigned exactly once from a cast/copy of another
++* variable) to the variable with debug information; null if there is none.
++* The root must not be assigned (a parameter) or be assigned once.
++*/
++ShPtr<Variable> DebugFieldNamer::rootVariable(ShPtr<Variable> var) const
++{
++	for (unsigned i = 0; var && i < 8; ++i)
++	{
++		auto cnt = assignCount.find(var);
++		unsigned n = cnt == assignCount.end() ? 0 : cnt->second;
++		bool known = funcVars && funcVars->count(var->getName())
++				&& !funcVars->at(var->getName()).pointee.empty();
++		if (known && (n == 0 || (n == 1 && !params.count(var))))
++			return var;
++
++		auto src = singleSource.find(var);
++		if (src == singleSource.end())
++			return nullptr;
++		var = cast<Variable>(skipCasts(src->second));
++	}
++	return nullptr;
++}
++
++/**
++* The structure/class @a expr points to, as far as debug information and
++* simple copies tell.
++*/
++std::string DebugFieldNamer::pointeeOf(ShPtr<Expression> expr, unsigned depth) const
++{
++	if (depth > 8 || !expr)
++		return std::string();
++	expr = skipCasts(expr);
++
++	if (auto var = cast<Variable>(expr))
++	{
++		if (auto root = rootVariable(var))
++			return funcVars->at(root->getName()).pointee;
++		auto src = singleSource.find(var);
++		if (src != singleSource.end())
++			return pointeeOf(src->second, depth + 1);
++		return std::string();
++	}
++	if (auto deref = cast<DerefOpExpr>(expr))
++	{
++		Access a;
++		FieldHit hit;
++		if (matchImpl(deref, a, hit, depth + 1)
++				&& hit.size == pointerSize && !a.accessType)
++			return hit.pointee;
++	}
++	return std::string();
++}
++
++bool DebugFieldNamer::match(ShPtr<DerefOpExpr> expr, Access& access) const
++{
++	FieldHit hit;
++	return matchImpl(expr, access, hit, 0);
++}
++
++/**
++* Recognizes an address computation like <tt>(T *)(v1 + 2008)</tt> as the
++* address of a field (<tt>&this->engineLock</tt>).
++*/
++bool DebugFieldNamer::matchAddress(ShPtr<Expression> expr, Access& access) const
++{
++	if (!funcVars || !expr || !isa<PointerType>(expr->getType()))
++		return false;
++	auto inner = skipCasts(expr);
++	if (!isa<AddOpExpr>(inner) && !isa<SubOpExpr>(inner))
++		return false;
++	FieldHit hit;
++	return resolveAccess(inner, 0, true, access, hit, 0);
++}
++
++bool DebugFieldNamer::matchImpl(
++		ShPtr<DerefOpExpr> expr,
++		Access& access,
++		FieldHit& hit,
++		unsigned depth) const
++{
++	if (!funcVars || depth > 8)
++		return false;
++
++	auto ptrType = cast<PointerType>(expr->getOperand()->getType());
++	if (!ptrType)
++		return false;
++	std::uint64_t accessSize = sizeOfType(ptrType->getContainedType());
++	if (!resolveAccess(expr->getOperand(), accessSize, false, access, hit, depth))
++		return false;
++	if (accessSize && hit.size && hit.size != accessSize)
++		access.accessType = ptrType->getContainedType();
++	return true;
++}
++
++/**
++* Resolves the address @a address (base + offset [+ index * scale]) to a field
++* of the structure the base points to. A base may also be a variable assigned
++* once from such an address (e.g. <tt>v5 = (char *)(v1 + 2056)</tt>).
++*/
++bool DebugFieldNamer::resolveAccess(
++		ShPtr<Expression> address,
++		std::uint64_t accessSize,
++		bool addressOf,
++		Access& access,
++		FieldHit& hit,
++		unsigned depth) const
++{
++	if (depth > 8)
++		return false;
++
++	AddressParts parts;
++	if (!splitAddress(address, pointerSize, parts))
++		return false;
++
++	ShPtr<Expression> base = parts.base;
++	std::int64_t offset = parts.offset;
++	std::string pointee = pointeeOf(base, depth + 1);
++
++	// A variable holding the address of a field: add up the offsets.
++	for (unsigned i = 0; pointee.empty() && i < 4; ++i)
++	{
++		auto var = cast<Variable>(skipCasts(base));
++		if (!var)
++			return false;
++		auto src = singleSource.find(var);
++		if (src == singleSource.end())
++			return false;
++		AddressParts inner;
++		if (!splitAddress(src->second, pointerSize, inner) || inner.index
++				|| inner.base == base)
++			return false;
++		base = inner.base;
++		offset += inner.offset;
++		pointee = pointeeOf(base, depth + 1);
++	}
++	if (pointee.empty() || offset < 0)
++		return false;
++
++	access = Access();
++	if (parts.index)
++	{
++		// An element of an array member with a variable index.
++		if (!findArrayField(pointee, static_cast<std::uint64_t>(offset),
++				static_cast<std::uint64_t>(parts.scale), hit))
++			return false;
++		access.index = parts.index;
++	}
++	else
++	{
++		if (addressOf && offset == 0)
++			return false;
++		if (!findField(pointee, static_cast<std::uint64_t>(offset),
++				accessSize, addressOf, hit))
++			return false;
++	}
++	access.path = hit.path;
++	access.addressOf = addressOf;
++
++	if (auto var = cast<Variable>(skipCasts(base)))
++	{
++		if (auto root = rootVariable(var))
++		{
++			access.base = root;
++		}
++		else
++		{
++			// A copy of another field (e.g. "v2 = this->engine").
++			access.base = var;
++			access.baseCast = pointee + " *";
++		}
++	}
++	else if (auto inner = cast<DerefOpExpr>(skipCasts(base)))
++	{
++		access.base = inner;
++	}
++	else
++	{
++		return false;
++	}
++	return true;
++}
++
++/**
++* The type to print in the declaration of @a var (a parameter or local of the
++* current function), when debug information names it; else empty.
++*/
++std::string DebugFieldNamer::declarationType(ShPtr<Variable> var) const
++{
++	if (!funcVars || !var)
++		return std::string();
++	auto it = funcVars->find(var->getName());
++	if (it == funcVars->end() || it->second.typeName.empty())
++		return std::string();
++
++	ShPtr<Type> t = var->getType();
++	bool isPtrName = it->second.pointerLevel > 0;
++	if (isa<PointerType>(t))
++		return isPtrName ? it->second.typeName : std::string();
++	if (auto it2 = cast<IntType>(t))
++	{
++		if (isPtrName)
++			return it2->getSize() == pointerSize * 8 ? it->second.typeName : std::string();
++		return it->second.typeName;
++	}
++	return std::string();
++}
++
++} // namespace llvmir2hll
++} // namespace retdec
+diff --git a/src/llvmir2hll/hll/hll_writer.cpp b/src/llvmir2hll/hll/hll_writer.cpp
+index 5718492..f4ec3eb 100644
+--- a/src/llvmir2hll/hll/hll_writer.cpp
++++ b/src/llvmir2hll/hll/hll_writer.cpp
+@@ -9,6 +9,7 @@
+ #include <sstream>
+ 
+ #include "retdec/llvmir2hll/hll/bracket_manager.h"
++#include "retdec/llvmir2hll/hll/debug_field_namer.h"
+ #include "retdec/llvmir2hll/hll/hll_writer.h"
+ #include "retdec/llvmir2hll/hll/output_manager.h"
+ #include "retdec/llvmir2hll/hll/output_managers/json_manager.h"
+@@ -198,6 +199,13 @@ void HLLWriter::setOptionUseCompoundOperators(bool use) {
+ 	optionUseCompoundOperators = use;
+ }
+ 
++/**
++* @brief Sets the namer of structure fields known from debug information.
++*/
++void HLLWriter::setDebugFieldNamer(ShPtr<DebugFieldNamer> namer) {
++	fieldNamer = namer;
++}
++
+ /**
+ * @brief Emits the code from the given module.
+ *
+@@ -544,6 +552,9 @@ bool HLLWriter::emitFunction(ShPtr<Function> func) {
+ 
+ 	currFunc = func;
+ 	currFuncGotoLabelCounter = 0;
++	if (fieldNamer) {
++		fieldNamer->startFunction(func);
++	}
+ 
+ 	out->addressPush(func->getStartAddress());
+ 
+@@ -561,6 +572,9 @@ bool HLLWriter::emitFunction(ShPtr<Function> func) {
+ 
+ 	func->accept(this);
+ 
++	if (fieldNamer) {
++		fieldNamer->endFunction();
++	}
+ 	currFunc.reset();
+ 	out->addressPop();
+ 
+diff --git a/src/llvmir2hll/hll/hll_writers/c_hll_writer.cpp b/src/llvmir2hll/hll/hll_writers/c_hll_writer.cpp
+index 86d7c6a..396fd5c 100644
+--- a/src/llvmir2hll/hll/hll_writers/c_hll_writer.cpp
++++ b/src/llvmir2hll/hll/hll_writers/c_hll_writer.cpp
+@@ -612,9 +612,77 @@ void CHLLWriter::visit(ShPtr<StructIndexOpExpr> expr) {
+ }
+ 
+ void CHLLWriter::visit(ShPtr<DerefOpExpr> expr) {
++	DebugFieldNamer::Access access;
++	if (fieldNamer && fieldNamer->match(expr, access)) {
++		emitFieldAccess(access);
++		return;
++	}
+ 	emitUnaryOpExpr("*", expr);
+ }
+ 
++/**
++* @brief Emits a memory access recognized as a structure field access, e.g.
++*        <tt>this->state.count</tt>.
++*/
++void CHLLWriter::emitFieldAccess(const DebugFieldNamer::Access &access) {
++	if (access.addressOf) {
++		out->operatorX("&");
++	} else if (access.accessType) {
++		// Only a part of the field (or the field with another type).
++		out->operatorX("*");
++		out->punctuation('(');
++		access.accessType->accept(this);
++		out->space();
++		out->operatorX("*");
++		out->punctuation(')');
++		out->operatorX("&");
++	}
++
++	if (!access.baseCast.empty()) {
++		out->punctuation('(');
++		out->punctuation('(');
++		out->dataType(access.baseCast);
++		out->punctuation(')');
++		access.base->accept(this);
++		out->punctuation(')');
++	} else {
++		access.base->accept(this);
++	}
++
++	// The path: members separated by dots, array indexes in brackets.
++	out->operatorX("->");
++	const std::string &path = access.path;
++	std::size_t i = 0;
++	while (i < path.size()) {
++		if (path[i] == '.') {
++			out->operatorX(".");
++			++i;
++		} else if (path[i] == '[') {
++			std::size_t end = path.find(']', i);
++			if (end == std::string::npos) {
++				end = path.size() - 1;
++			}
++			out->punctuation('[');
++			out->constantInt(path.substr(i + 1, end - i - 1));
++			out->punctuation(']');
++			i = end + 1;
++		} else {
++			std::size_t end = path.find_first_of(".[", i);
++			if (end == std::string::npos) {
++				end = path.size();
++			}
++			out->memberId(path.substr(i, end - i));
++			i = end;
++		}
++	}
++
++	if (access.index) {
++		out->punctuation('[');
++		access.index->accept(this);
++		out->punctuation(']');
++	}
++}
++
+ void CHLLWriter::visit(ShPtr<NotOpExpr> expr) {
+ 	emitUnaryOpExpr("!", expr);
+ }
+@@ -1324,11 +1392,21 @@ bool CHLLWriter::emitFunctionPrototype(ShPtr<Function> func) {
+ 		return false;
+ 	}
+ 
++	// Parameter types from debug information, as in the definition.
++	bool namerStarted = fieldNamer && !currFunc;
++	if (namerStarted) {
++		fieldNamer->startFunction(func);
++	}
++
+ 	out->addressPush(func->getStartAddress());
+ 	emitFunctionHeader(func);
+ 	out->punctuation(';');
+ 	out->addressPop();
+ 	out->newLine();
++
++	if (namerStarted) {
++		fieldNamer->endFunction();
++	}
+ 	return true;
+ }
+ 
+@@ -1562,6 +1640,17 @@ void CHLLWriter::emitVarWithType(ShPtr<Variable> var) {
+ 		return;
+ 	}
+ 
++	// The type as written in the source, when debug information has it.
++	// (Outside of a function, the namer has no variables and returns "".)
++	std::string debugType = fieldNamer
++		? fieldNamer->declarationType(var) : std::string();
++	if (!debugType.empty()) {
++		out->dataType(debugType);
++		out->space();
++		var->accept(this);
++		return;
++	}
++
+ 	varType->accept(this);
+ 	out->space();
+ 	var->accept(this);
+@@ -1781,6 +1870,13 @@ void CHLLWriter::emitTypeOfElementsInArray(ShPtr<ArrayType> arrayType) {
+ * @brief Emits the given cast in the standard way.
+ */
+ void CHLLWriter::emitCastInStandardWay(ShPtr<CastExpr> expr) {
++	// The address of a structure field known from debug information.
++	DebugFieldNamer::Access access;
++	if (fieldNamer && fieldNamer->matchAddress(expr, access)) {
++		emitFieldAccess(access);
++		return;
++	}
++
+ 	out->punctuation('(');
+ 	expr->getType()->accept(this);
+ 	out->punctuation(')');
+diff --git a/src/llvmir2hll/llvm/llvmir2bir_converter/cfg_node.cpp b/src/llvmir2hll/llvm/llvmir2bir_converter/cfg_node.cpp
+index 1ae32c5..8f1de4d 100644
+--- a/src/llvmir2hll/llvm/llvmir2bir_converter/cfg_node.cpp
++++ b/src/llvmir2hll/llvm/llvmir2bir_converter/cfg_node.cpp
+@@ -105,6 +105,20 @@ llvm::Value *CFGNode::getCond() const {
+ 	return nullptr;
+ }
+ 
++/**
++* @brief Returns the condition merged from several branches, if any.
++*/
++ShPtr<Expression> CFGNode::getMergedCond() const {
++	return mergedCond;
++}
++
++/**
++* @brief Sets the condition merged from several branches.
++*/
++void CFGNode::setMergedCond(ShPtr<Expression> cond) {
++	mergedCond = cond;
++}
++
+ /**
+ * @brief Returns the body in BIR of this node.
+ */
+diff --git a/src/llvmir2hll/llvm/llvmir2bir_converter/structure_converter.cpp b/src/llvmir2hll/llvm/llvmir2bir_converter/structure_converter.cpp
+index 7982cea..296eca3 100644
+--- a/src/llvmir2hll/llvm/llvmir2bir_converter/structure_converter.cpp
++++ b/src/llvmir2hll/llvm/llvmir2bir_converter/structure_converter.cpp
+@@ -5,6 +5,7 @@
+ */
+ 
+ #include <algorithm>
++#include <unordered_map>
+ 
+ #include <llvm/Analysis/LoopInfo.h>
+ #include <llvm/Analysis/ScalarEvolution.h>
+@@ -13,7 +14,9 @@
+ #include <llvm/IR/Instructions.h>
+ #include <llvm/Pass.h>
+ 
++#include "retdec/llvmir2hll/ir/and_op_expr.h"
+ #include "retdec/llvmir2hll/ir/assign_stmt.h"
++#include "retdec/llvmir2hll/ir/or_op_expr.h"
+ #include "retdec/llvmir2hll/ir/break_stmt.h"
+ #include "retdec/llvmir2hll/ir/const_bool.h"
+ #include "retdec/llvmir2hll/ir/const_int.h"
+@@ -59,6 +62,14 @@ const unsigned LIMIT_CLONED_STATEMENTS = 5;
+ /// if target body has less statements, it is inserted in place of goto statement
+ const unsigned MIN_GOTO_STATEMENTS = 3;
+ 
++/// Join nodes up to this many statements may be duplicated instead of
++/// being reached by goto.
++const unsigned LIMIT_DUPLICATED_JOIN_STATEMENTS = 10;
++
++/// Limits of duplication per function: nodes and statements in total.
++const std::size_t LIMIT_DUPLICATED_JOINS = 16;
++const std::size_t LIMIT_DUPLICATED_STATEMENTS = 120;
++
+ } // anonymous namespace
+ 
+ /**
+@@ -91,7 +102,8 @@ ShPtr<Statement> StructureConverter::convertFuncBody(llvm::Function &func) {
+ 	auto cfg = createCFG(func.getEntryBlock());
+ 	detectBackEdges(cfg);
+ 
+-	while (cfg->getSuccNum() != 0 && reduceCFG(cfg)) {
++	while (cfg->getSuccNum() != 0 &&
++			(reduceCFG(cfg) || duplicateSmallJoin(cfg))) {
+ 		// Keep looping until the CFG is reduced.
+ 	}
+ 
+@@ -457,6 +469,12 @@ bool StructureConverter::inspectCFGNode(ShPtr<CFGNode> node) {
+ 	} else if (isIfStatement(node, 1) || isIfStatementWithTerminatingBranch(node, 1)) {
+ 		reduceToIfStatement(node, 1);
+ 		return true;
++	} else if (isShortCircuitCondition(node, 0)) {
++		reduceToShortCircuitCondition(node, 0);
++		return true;
++	} else if (isShortCircuitCondition(node, 1)) {
++		reduceToShortCircuitCondition(node, 1);
++		return true;
+ 	} else if (isIfStatementWithBreakInLoop(node, 0)) {
+ 		reduceToIfElseStatementWithBreakInLoop(node, 0);
+ 		return true;
+@@ -1097,7 +1115,7 @@ void StructureConverter::reduceToIfElseStatement(ShPtr<CFGNode> node) {
+ 	generatedNodes.insert(node->getSucc(0));
+ 	generatedNodes.insert(node->getSucc(1));
+ 
+-	auto cond = converter->convertValueToExpression(node->getCond());
++	auto cond = getBranchCond(node);
+ 	auto newSucc = node->getSucc(0)->getSucc(0);
+ 	auto trueBody = getIfClauseBody(node, node->getSucc(0), newSucc);
+ 	auto falseBody = getIfClauseBody(node, node->getSucc(1), newSucc);
+@@ -1107,6 +1125,293 @@ void StructureConverter::reduceToIfElseStatement(ShPtr<CFGNode> node) {
+ 	node->addSuccessor(newSucc);
+ }
+ 
++/**
++* @brief Returns the branch condition of the given node (merged from several
++*        branches, if they have been merged).
++*/
++ShPtr<Expression> StructureConverter::getBranchCond(
++		const ShPtr<CFGNode> &node) const {
++	if (auto merged = node->getMergedCond()) {
++		return ucast<Expression>(merged->clone());
++	}
++	return converter->convertValueToExpression(node->getCond());
++}
++
++/**
++* @brief Does the first basic block of the given node begin with a PHI node?
++*/
++bool StructureConverter::startsWithPHI(const ShPtr<CFGNode> &node) const {
++	auto bb = node->getFirstBB();
++	return bb && !bb->empty() && llvm::isa<llvm::PHINode>(bb->front());
++}
++
++/**
++* @brief Determines whether the given node @a node and its successor on index
++*        @a succ form one condition joined by && or ||.
++*
++* That is the successor does nothing but branch again, and one of its
++* targets is the other target of @a node:
++* @code
++* node: if (c1) goto B; else goto T;
++* B:    if (c2) goto T; else goto C;
++* @endcode
++* which is <tt>if (!c1 || c2) goto T; else goto C;</tt>.
++*
++* @par Preconditions
++*  - @a node is non-null
++*  - @a succ has value 0 or 1
++*/
++bool StructureConverter::isShortCircuitCondition(const ShPtr<CFGNode> &node,
++		std::size_t succ) const {
++	PRECONDITION_NON_NULL(node);
++	PRECONDITION(succ == 0 || succ == 1, "succ is not 0 or 1");
++
++	auto isTwoWayBranch = [](const ShPtr<CFGNode> &n) {
++		if (n->getSuccNum() != 2) {
++			return false;
++		}
++		if (n->getMergedCond()) {
++			return true;
++		}
++		auto br = llvm::dyn_cast<llvm::BranchInst>(n->getTerm());
++		return br && br->isConditional();
++	};
++
++	if (!isTwoWayBranch(node)) {
++		return false;
++	}
++
++	auto b = node->getSucc(succ);
++	auto t = node->getSucc(1 - succ);
++	if (b == node || t == node || b == t || !isTwoWayBranch(b) ||
++			b->getPredsNum() != 1 || skipEmptyStmts(b->getBody())) {
++		return false;
++	}
++
++	std::size_t bt;
++	if (b->getSucc(0) == t) {
++		bt = 0;
++	} else if (b->getSucc(1) == t) {
++		bt = 1;
++	} else {
++		return false;
++	}
++	auto c = b->getSucc(1 - bt);
++	if (c == node || c == b || c == t) {
++		return false;
++	}
++
++	// Loops are structured by their own rules; do not touch their headers
++	// and back edges.
++	if (node->isBackEdge(b) || node->isBackEdge(t) ||
++			b->isBackEdge(t) || b->isBackEdge(c)) {
++		return false;
++	}
++	if (isLoopHeader(node) || isLoopHeader(b) || isLoopHeader(t) ||
++			isLoopHeader(c) || getLoopFor(node) != getLoopFor(b)) {
++		return false;
++	}
++
++	// PHI nodes take values by the incoming edge, which would disappear.
++	return !startsWithPHI(t) && !startsWithPHI(c);
++}
++
++/**
++* @brief Merges the given node @a node and its successor on index @a succ into
++*        one node branching on a condition joined by && or ||.
++*
++* @par Preconditions
++*  - isShortCircuitCondition(node, succ) is true
++*/
++void StructureConverter::reduceToShortCircuitCondition(ShPtr<CFGNode> node,
++		std::size_t succ) {
++	auto b = node->getSucc(succ);
++	auto t = node->getSucc(1 - succ);
++	std::size_t bt = b->getSucc(0) == t ? 0 : 1;
++	auto c = b->getSucc(1 - bt);
++
++	auto c1 = getBranchCond(node);
++	auto c2 = getBranchCond(b);
++
++	// Either "go to C when node goes to B and B goes to C" (&&) or "go to T
++	// when node goes to T or B goes to T" (||); use the one needing fewer
++	// negations.
++	std::size_t andNegations = (succ == 1) + (bt == 0);
++	ShPtr<Expression> cond;
++	ShPtr<CFGNode> ifTrue, ifFalse;
++	if (andNegations <= 1) {
++		auto toB = succ == 0 ? c1 : ExpressionNegater::negate(c1);
++		auto bToC = bt == 1 ? c2 : ExpressionNegater::negate(c2);
++		cond = AndOpExpr::create(toB, bToC);
++		ifTrue = c;
++		ifFalse = t;
++	} else {
++		auto toT = succ == 1 ? c1 : ExpressionNegater::negate(c1);
++		auto bToT = bt == 0 ? c2 : ExpressionNegater::negate(c2);
++		cond = OrOpExpr::create(toT, bToT);
++		ifTrue = t;
++		ifFalse = c;
++	}
++
++	node->removeSucc(1);
++	node->removeSucc(0);
++	while (b->getSuccNum() > 0) {
++		b->removeSucc(0);
++	}
++	generatedNodes.insert(b);
++
++	node->addSuccessor(ifTrue);
++	node->addSuccessor(ifFalse);
++	node->setMergedCond(cond);
++}
++
++/**
++* @brief Can the given statements be duplicated? They must be few (@a count
++*        accumulates their number) and contain no loops, switches, gotos,
++*        breaks and continues.
++*/
++bool StructureConverter::canDuplicateBody(ShPtr<Statement> stmt,
++		unsigned &count) const {
++	for (; stmt; stmt = stmt->getSuccessor()) {
++		if (isa<GotoStmt>(stmt) || isa<BreakStmt>(stmt) ||
++				isa<ContinueStmt>(stmt) || isa<WhileLoopStmt>(stmt) ||
++				isa<ForLoopStmt>(stmt) || isa<UForLoopStmt>(stmt) ||
++				isa<SwitchStmt>(stmt)) {
++			return false;
++		}
++		if (++count > LIMIT_DUPLICATED_JOIN_STATEMENTS) {
++			return false;
++		}
++		if (auto ifStmt = cast<IfStmt>(stmt)) {
++			for (auto i = ifStmt->clause_begin(), e = ifStmt->clause_end();
++					i != e; ++i) {
++				if (!canDuplicateBody(i->second, count)) {
++					return false;
++				}
++			}
++			if (!canDuplicateBody(ifStmt->getElseClause(), count)) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++/**
++* @brief When nothing else can be reduced in @a region (the function or
++*        a loop), duplicates one small node reached from several places, so
++*        one of them gets its own copy and the structuring can go on instead
++*        of resorting to gotos.
++*
++* A node is duplicated for one predecessor at a time (the last one in the
++* breadth-first order). Loop headers, loop successors, nodes on back edges
++* and nodes whose successors begin with PHI nodes are never duplicated; the
++* duplication is limited per function.
++*
++* @return @c true if a node has been duplicated.
++*/
++bool StructureConverter::duplicateSmallJoin(ShPtr<CFGNode> region) {
++	PRECONDITION_NON_NULL(region);
++
++	if (duplicatedNodes >= LIMIT_DUPLICATED_JOINS) {
++		return false;
++	}
++
++	auto loop = getLoopFor(region);
++	CFGNodeVector order;
++	std::unordered_map<CFGNode *, std::size_t> index;
++	auto collect = [&order, &index](ShPtr<CFGNode> n) {
++		index.emplace(n.get(), order.size());
++		order.push_back(n);
++		return false;
++	};
++	if (loop) {
++		BFSTraverseLoop(region, collect);
++	} else {
++		BFSTraverse(region, collect);
++	}
++
++	for (const auto &node: order) {
++		if (node == region || node->getPredsNum() < 2 ||
++				isLoopHeader(node) || getLoopFor(node) != loop ||
++				hasItem(generatedNodes, node) ||
++				node->hasStatementSuccessor()) {
++			continue;
++		}
++
++		bool ok = true;
++		for (const auto &lh: loopHeaders) {
++			if (lh.second->getStatementSuccessor() == node) {
++				ok = false;
++			}
++		}
++		for (const auto &s: node->getSuccessors()) {
++			if (s == node || node->isBackEdge(s) || startsWithPHI(s)) {
++				ok = false;
++			}
++		}
++		unsigned count = 0;
++		if (!ok || !canDuplicateBody(node->getBody(), count) ||
++				duplicatedStmts + count > LIMIT_DUPLICATED_STATEMENTS) {
++			continue;
++		}
++
++		// The predecessor getting the copy: the last one in BFS order with
++		// a single ordinary edge to the node.
++		ShPtr<CFGNode> pred;
++		std::size_t predIndex = 0;
++		for (const auto &p: node->getPredecessors()) {
++			auto it = index.find(p.get());
++			if (it == index.end() || getLoopFor(p) != loop) {
++				ok = false;
++				break;
++			}
++			if (p->hasStatementSuccessor()) {
++				continue;
++			}
++			std::size_t edges = 0;
++			bool backEdge = false;
++			for (const auto &s: p->getSuccessors()) {
++				edges += s == node;
++				backEdge = backEdge || p->isBackEdge(s);
++			}
++			if (edges != 1 || backEdge) {
++				continue;
++			}
++			if (!pred || it->second > predIndex) {
++				pred = p;
++				predIndex = it->second;
++			}
++		}
++		if (!ok || !pred) {
++			continue;
++		}
++
++		auto clone = std::make_shared<CFGNode>(node->getFirstBB(),
++			Statement::cloneStatements(node->getBody()));
++		clone->setLastBB(node->getLastBB());
++		if (auto merged = node->getMergedCond()) {
++			clone->setMergedCond(ucast<Expression>(merged->clone()));
++		}
++		for (const auto &s: node->getSuccessors()) {
++			clone->addSuccessor(s);
++		}
++
++		auto succs = pred->getSuccessors();
++		while (pred->getSuccNum() > 0) {
++			pred->removeSucc(0);
++		}
++		for (const auto &s: succs) {
++			pred->addSuccessor(s == node ? clone : s);
++		}
++
++		++duplicatedNodes;
++		duplicatedStmts += count;
++		return true;
++	}
++	return false;
++}
++
+ /**
+ * @brief Reduces node @a node and its successor on index @a succ into a single
+ *        node with if statement without else clause.
+@@ -1122,7 +1427,7 @@ void StructureConverter::reduceToIfStatement(ShPtr<CFGNode> node,
+ 
+ 	generatedNodes.insert(node->getSucc(succ));
+ 
+-	auto cond = converter->convertValueToExpression(node->getCond());
++	auto cond = getBranchCond(node);
+ 	if (succ == 1) {
+ 		cond = ExpressionNegater::negate(cond);
+ 	}
+@@ -1151,7 +1456,7 @@ void StructureConverter::reduceToIfStatementClone(ShPtr<CFGNode> node,
+ 
+ 	generatedNodes.insert(node->getSucc(succ));
+ 
+-	auto cond = converter->convertValueToExpression(node->getCond());
++	auto cond = getBranchCond(node);
+ 	if (succ == 1) {
+ 		cond = ExpressionNegater::negate(cond);
+ 	}
+@@ -1178,7 +1483,7 @@ void StructureConverter::reduceToIfElseStatementWithBreakInLoop(ShPtr<CFGNode> n
+ 	PRECONDITION_NON_NULL(node);
+ 	PRECONDITION(succ == 0 || succ == 1, "succ is not 0 or 1");
+ 
+-	auto cond = converter->convertValueToExpression(node->getCond());
++	auto cond = getBranchCond(node);
+ 	if (succ == 1) {
+ 		cond = ExpressionNegater::negate(cond);
+ 	}
+@@ -1223,7 +1528,7 @@ void StructureConverter::reduceToIfElseStatementWithBreakByGotoInLoop(ShPtr<CFGN
+ 	PRECONDITION_NON_NULL(node);
+ 	PRECONDITION(succ == 0 || succ == 1, "succ is not 0 or 1");
+ 
+-	auto cond = converter->convertValueToExpression(node->getCond());
++	auto cond = getBranchCond(node);
+ 	if (succ == 1) {
+ 		cond = ExpressionNegater::negate(cond);
+ 	}
+@@ -1259,7 +1564,7 @@ void StructureConverter::reduceToIfElseStatementWithContinue(ShPtr<CFGNode> node
+ 	PRECONDITION_NON_NULL(node);
+ 	PRECONDITION(succ == 0 || succ == 1, "succ is not 0 or 1");
+ 
+-	auto cond = converter->convertValueToExpression(node->getCond());
++	auto cond = getBranchCond(node);
+ 	if (succ == 1) {
+ 		cond = ExpressionNegater::negate(cond);
+ 	}
+@@ -1396,7 +1701,7 @@ void StructureConverter::reduceToNestedWhileTrueLoopWithContinueInHeader(
+ 	PRECONDITION_NON_NULL(node);
+ 	PRECONDITION(succ == 0 || succ == 1, "succ is not 0 or 1");
+ 
+-	auto cond = converter->convertValueToExpression(node->getCond());
++	auto cond = getBranchCond(node);
+ 	if (succ == 0) {
+ 		cond = ExpressionNegater::negate(cond);
+ 	}
+@@ -1456,7 +1761,7 @@ void StructureConverter::structureByGotos(ShPtr<CFGNode> cfg) {
+ 		auto switchInst = llvm::dyn_cast<llvm::SwitchInst>(node->getTerm());
+ 		if (node->getSuccNum() > 0 && switchInst &&
+ 				!hasItem(reducedSwitches, node->getLastBB())) {
+-			auto controlExpr = converter->convertValueToExpression(node->getCond());
++			auto controlExpr = getBranchCond(node);
+ 			auto switchStmt = SwitchStmt::create(controlExpr, nullptr,
+ 				node->getBody()->getAddress());
+ 
+@@ -1477,7 +1782,7 @@ void StructureConverter::structureByGotos(ShPtr<CFGNode> cfg) {
+ 			node->appendToBody(switchStmt);
+ 			reducedSwitches.insert(node->getLastBB());
+ 		} else if (node->getSuccNum() == 2) {
+-			auto cond = converter->convertValueToExpression(node->getCond());
++			auto cond = getBranchCond(node);
+ 			auto ifTrue = getGotoForSuccessor(node, node->getSucc(0));
+ 			auto ifFalse = getGotoForSuccessor(node, node->getSucc(1));
+ 			node->appendToBody(getIfStmt(cond, ifTrue, ifFalse));
+@@ -1613,7 +1918,8 @@ void StructureConverter::completelyReduceLoop(ShPtr<CFGNode> loopNode) {
+ 		return this->inspectCFGNode(node);
+ 	};
+ 
+-	while (!hasItem(reducedLoops, loop) && BFSTraverse(loopNode, func)) {
++	while (!hasItem(reducedLoops, loop) &&
++			(BFSTraverse(loopNode, func) || duplicateSmallJoin(loopNode))) {
+ 		// Keep looping until the loop is reduced.
+ 	}
+ 
+@@ -2443,6 +2749,8 @@ void StructureConverter::cleanUp() {
+ 	gotoTargetsToCfgNodes.clear();
+ 	targetReferences.clear();
+ 	stmtClones.clear();
++	duplicatedNodes = 0;
++	duplicatedStmts = 0;
+ }
+ 
+ } // namespace llvmir2hll
+diff --git a/src/llvmir2hll/llvm/llvmir2bir_converter.cpp b/src/llvmir2hll/llvm/llvmir2bir_converter.cpp
+index 6129563..1363005 100644
+--- a/src/llvmir2hll/llvm/llvmir2bir_converter.cpp
++++ b/src/llvmir2hll/llvm/llvmir2bir_converter.cpp
+@@ -285,7 +285,8 @@ void LLVMIR2BIRConverter::makeIdentifiersValid() {
+ */
+ void LLVMIR2BIRConverter::makeGlobVarsIdentifiersValid() {
+ 	for (auto &globVar: resModule->getGlobalVars()) {
+-		globVar->setName(makeIdentifierValid(globVar->getName()));
++		// Readable qualified names (ns::Class::member), not hex-encoded ones.
++		globVar->setName(makeNameReadable(globVar->getName()));
+ 	}
+ }
+ 
+@@ -304,7 +305,8 @@ void LLVMIR2BIRConverter::makeFuncsIdentifiersValid() {
+ *        name, parameters and local variables).
+ */
+ void LLVMIR2BIRConverter::makeFuncIdentifiersValid(ShPtr<Function> func) const {
+-	func->setName(makeIdentifierValid(func->getName()));
++	// Readable qualified names (ns::Class::method), not hex-encoded ones.
++	func->setName(makeNameReadable(func->getName()));
+ 	makeFuncVariablesValid(func);
+ }
+ 
+diff --git a/src/llvmir2hll/llvmir2hll.cpp b/src/llvmir2hll/llvmir2hll.cpp
+index 8c458d3..d7b5be7 100644
+--- a/src/llvmir2hll/llvmir2hll.cpp
++++ b/src/llvmir2hll/llvmir2hll.cpp
+@@ -3,6 +3,7 @@
+ #include <fstream>
+ #include <memory>
+ 
++#include "retdec/llvmir2hll/hll/debug_field_namer.h"
+ #include "retdec/llvmir2hll/llvmir2hll.h"
+ #include "retdec/utils/io/log.h"
+ 
+@@ -677,6 +678,14 @@ void LlvmIr2Hll::emitTargetHLLCode()
+ 	hllWriter->setOptionUseCompoundOperators(
+ 		!globalConfig->parameters.isBackendNoCompoundOperators()
+ 	);
++	if (!globalConfig->debugVarTypes.empty())
++	{
++		hllWriter->setDebugFieldNamer(std::make_shared<llvmir2hll::DebugFieldNamer>(
++			globalConfig->debugLayouts,
++			globalConfig->debugVarTypes,
++			globalConfig->architecture.getBitSize() / 8
++		));
++	}
+ 	hllWriter->emitTargetCode(resModule);
+ }
+ 
+diff --git a/src/llvmir2hll/utils/string.cpp b/src/llvmir2hll/utils/string.cpp
+index f2bffa6..d8f1ab4 100644
+--- a/src/llvmir2hll/utils/string.cpp
++++ b/src/llvmir2hll/utils/string.cpp
+@@ -48,6 +48,41 @@ std::string makeIdentifierValid(const std::string &id) {
+ 	return resId;
+ }
+ 
++/**
++* @brief Makes a function or global variable name printable while keeping it
++*        readable.
++*
++* Unlike makeIdentifierValid(), characters that build qualified C++ names are
++* kept, so the output shows @c juce::String::operator==, @c operator delete[]
++* or @c std::vector<int> instead of @c juce_3a__3a_String_3a__3a_operator_3d__3d_.
++* Only control and non-ASCII characters are encoded, and dots become
++* underscores (LLVM name suffixes like @c .1). Plain C names are unchanged.
++*/
++std::string makeNameReadable(const std::string &name) {
++	static const std::string keep = ":<>,~*&[]()=!+-/%^|` '";
++	std::string res;
++	res.reserve(name.size());
++	for (auto c : name) {
++		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++				(c >= '0' && c <= '9') || c == '_') {
++			res += c;
++		} else if (c == '.') {
++			res += '_';
++		} else if (keep.find(c) != std::string::npos) {
++			res += c;
++		} else {
++			res += "_" + utils::intToHexString(c) + "_";
++		}
++	}
++	// A name never starts or ends with a space.
++	auto b = res.find_first_not_of(' ');
++	if (b == std::string::npos) {
++		return makeIdentifierValid(name);
++	}
++	auto e = res.find_last_not_of(' ');
++	return res.substr(b, e - b + 1);
++}
++
+ /**
+ * @brief Returns the address extracted from the given name.
+ *
+diff --git a/src/llvmir2hll/var_renamer/var_renamer.cpp b/src/llvmir2hll/var_renamer/var_renamer.cpp
+index 26c68e7..23df7eb 100644
+--- a/src/llvmir2hll/var_renamer/var_renamer.cpp
++++ b/src/llvmir2hll/var_renamer/var_renamer.cpp
+@@ -127,8 +127,10 @@ void VarRenamer::assignNameFromDebugInfoIfAvail(ShPtr<Variable> var,
+ 		return;
+ 	}
+ 
+-	// Ensure that we have a valid identifier before assigning it.
+-	varDebugName = makeIdentifierValid(varDebugName);
++	// Ensure that we have a valid identifier before assigning it. Global
++	// variables keep readable qualified names (ns::Class::member).
++	varDebugName = func ? makeIdentifierValid(varDebugName)
++		: makeNameReadable(varDebugName);
+ 
+ 	assignName(var, varDebugName, func);
+ }
+diff --git a/src/pdbparser/pdb_file.cpp b/src/pdbparser/pdb_file.cpp
+index 0c64f41..91e6e83 100644
+--- a/src/pdbparser/pdb_file.cpp
++++ b/src/pdbparser/pdb_file.cpp
+@@ -130,6 +130,7 @@ void PDBFile::initialize(uint64_t image_base)
+ 		int pdb_psi_num = dbi_header_v700->snPSSyms;
+ 		int pdb_sym_num = dbi_header_v700->snSymRecs;
+ 		pdb_symbols = new PDBSymbols(&streams[pdb_gsi_num],&streams[pdb_psi_num],&streams[pdb_sym_num],modules,sections,pdb_types);
++		pdb_symbols->set_machine(dbi_header_v700->wMachine);
+ 		pdb_symbols->parse_symbols();
+ 	}
+ 	pdb_initialized = true;
+diff --git a/src/pdbparser/pdb_symbols.cpp b/src/pdbparser/pdb_symbols.cpp
+index 20f3b05..8dd9bda 100644
+--- a/src/pdbparser/pdb_symbols.cpp
++++ b/src/pdbparser/pdb_symbols.cpp
+@@ -46,6 +46,16 @@ void dump_local_variable(PDBLocalVariable &var)
+ 			        var.offset, var.type_index);
+ 			break;
+ 		}
++		case PDBLVLOC_ENTRY_STACK:
++		{
++			printf("\t\tSTACK block: %d entry-sp offset: %d type: %08x ", var.block, var.offset, var.type_index);
++			break;
++		}
++		case PDBLVLOC_UNKNOWN:
++		{
++			printf("\t\tUNKNOWN block: %d type: %08x ", var.block, var.type_index);
++			break;
++		}
+ 		default:
+ 			break;
+ 	}
+@@ -110,8 +120,154 @@ void PDBFunction::dump(void)
+ 	puts("");
+ }
+ 
++namespace {
++
++// CodeView symbol records describing where an S_LOCAL variable lives.
++const PDB_WORD S_DEFRANGE_REGISTER = 0x1141;
++const PDB_WORD S_DEFRANGE_FRAMEPOINTER_REL = 0x1142;
++const PDB_WORD S_DEFRANGE_SUBFIELD_REGISTER = 0x1143;
++const PDB_WORD S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE = 0x1144;
++const PDB_WORD S_DEFRANGE_REGISTER_REL = 0x1145;
++const PDB_WORD S_INLINESITE = 0x114D;
++const PDB_WORD S_INLINESITE_END = 0x114E;
++const PDB_WORD S_INLINESITE2 = 0x115D;
++
++// CodeView register numbers (cvconst.h).
++const int CV_REG_EBX = 20;
++const int CV_REG_ESP = 21;
++const int CV_REG_EBP = 22;
++const int CV_ALLREG_VFRAME = 30006;
++const int CV_AMD64_RBP = 334;
++const int CV_AMD64_RSP = 335;
++const int CV_AMD64_R13 = 341;
++
++bool isDefRange(PDB_WORD type)
++{
++	return type >= 0x113F && type <= S_DEFRANGE_REGISTER_REL;
++}
++
++/// How much a location tells: stack beats register beats nothing, because
++/// only stack locations let the decompiler name its stack variables.
++int locationRank(ePDBLocVarLocation l)
++{
++	switch (l)
++	{
++		case PDBLVLOC_UNKNOWN: return 0;
++		case PDBLVLOC_REGISTER: return 1;
++		default: return 2;
++	}
++}
++
++template<typename T>
++T readField(const void* sym, std::size_t offset)
++{
++	T v;
++	memcpy(&v, reinterpret_cast<const char*>(sym) + offset, sizeof(T));
++	return v;
++}
++
++} // anonymous namespace
++
++PDBLocalVariable* PDBFunction::find_variable(const char* nm)
++{
++	for (auto& v : arguments)
++		if (strcmp(v.name, nm) == 0)
++			return &v;
++	for (auto& v : loc_variables)
++		if (strcmp(v.name, nm) == 0)
++			return &v;
++	return nullptr;
++}
++
++PDBLocalVariable* PDBFunction::pending_variable()
++{
++	auto& vec = pending_is_arg ? arguments : loc_variables;
++	if (pending_index < 0 || pending_index >= int(vec.size()))
++		return nullptr;
++	return &vec[pending_index];
++}
++
++/**
++ * Register the frame pointer of this function's frame points by, from the
++ * encoded base pointers in S_FRAMEPROC (parameters and locals may differ).
++ * @return CodeView register number, or -1 if not known.
++ */
++int PDBFunction::frame_base_register(bool isParam) const
++{
++	if (!has_frameproc)
++		return -1;
++	unsigned enc = isParam ? (frame_flags >> 16) & 3 : (frame_flags >> 14) & 3;
++	switch (enc)
++	{
++		case 1: return is_x64 ? CV_AMD64_RSP : CV_ALLREG_VFRAME;
++		case 2: return is_x64 ? CV_AMD64_RBP : CV_REG_EBP;
++		case 3: return is_x64 ? CV_AMD64_R13 : CV_REG_EBX;
++		default: return -1;
++	}
++}
++
++/**
++ * Set a register-relative stack location. Where the base register is known
++ * relative to the stack pointer at function entry, store the location in that
++ * base (what the decompiler uses): x64/x86 stack pointer after the prologue
++ * is entry SP - saved registers - fixed frame; x86 EBP frame pointer is entry
++ * SP - 4 (push ebp; mov ebp, esp). RBP/R13/EBX/VFRAME bases depend on code not
++ * described in the PDB and stay register-relative.
++ */
++void PDBFunction::set_frame_relative_location(PDBLocalVariable& var, bool,
++        int baseRegister, int off)
++{
++	if (has_frameproc && ((is_x64 && baseRegister == CV_AMD64_RSP) || (!is_x64 && baseRegister == CV_REG_ESP)))
++	{
++		var.location = PDBLVLOC_ENTRY_STACK;
++		var.offset = off - int(saved_regs_size) - int(frame_size);
++		var.register_num = baseRegister;
++	}
++	else if (!is_x64 && baseRegister == CV_REG_EBP)
++	{
++		var.location = PDBLVLOC_ENTRY_STACK;
++		var.offset = off - 4;
++		var.register_num = baseRegister;
++	}
++	else
++	{
++		var.location = PDBLVLOC_REGREL32;
++		var.offset = off;
++		var.register_num = baseRegister;
++	}
++}
++
++/**
++ * Add a variable, or - when one of the same name was already described (an
++ * S_LOCAL and an S_REGREL32 of the same parameter, several live ranges) -
++ * only improve its location.
++ * @return @c true if a new variable was added.
++ */
++bool PDBFunction::add_or_merge_variable(const PDBLocalVariable& var, bool isParam)
++{
++	if (auto* existing = find_variable(var.name))
++	{
++		if (locationRank(var.location) > locationRank(existing->location))
++		{
++			existing->location = var.location;
++			existing->offset = var.offset;
++			existing->register_num = var.register_num;
++		}
++		return false;
++	}
++	if (isParam)
++		arguments.push_back(var);  // variable is function argument
++	else
++		loc_variables.push_back(var);  // variable is local variable
++	return true;
++}
++
+ bool PDBFunction::parse_symbol(PDBGeneralSymbol *symbol, PDBTypes *types, PDBSymbols *pdbsyms)
+ {
++	// S_DEFRANGE_* records belong to the S_LOCAL right before them.
++	if (symbol->type != S_LOCAL && !isDefRange(symbol->type))
++		pending_index = -1;
++
+ 	switch (symbol->type)
+ 	{
+ 		case S_GPROC32:
+@@ -143,10 +299,17 @@ bool PDBFunction::parse_symbol(PDBGeneralSymbol *symbol, PDBTypes *types, PDBSym
+ 			blocks.push_back(func_sym->off);  // First block is function's beginning
+ 			depth = 1;
+ 			cur_block = 0;
++			is_x64 = pdbsyms->is_x64();
+ 			break;
+ 		}
+ 		case S_FRAMEPROC:
+ 		{  // Function stack frame
++			FRAMEPROCSYM *frame_sym = reinterpret_cast<FRAMEPROCSYM *>(symbol);
++			has_frameproc = true;
++			frame_size = frame_sym->cbFrame;
++			saved_regs_size = frame_sym->cbSaveRegs;
++			// Flags are an unaligned DWORD at 0x1A (encoded base pointers).
++			frame_flags = readField<PDB_DWORD>(symbol, 0x1A);
+ 			break;
+ 		}
+ 		case S_REGREL32:
+@@ -156,10 +319,92 @@ bool PDBFunction::parse_symbol(PDBGeneralSymbol *symbol, PDBTypes *types, PDBSym
+ 			{  // Fill local variable structure
+ 			        reinterpret_cast<char *>(lvar_sym->name), PDBLVLOC_REGREL32, cur_block, lvar_sym->off,
+ 			                lvar_sym->reg, lvar_sym->typind, types->get_type_by_index(lvar_sym->typind), };
+-			if ((args_remain--) > 0)
+-				arguments.push_back(new_var);  // variable is function argument
+-			else
+-				loc_variables.push_back(new_var);  // variable is local variable
++			set_frame_relative_location(new_var, false, lvar_sym->reg, lvar_sym->off);
++			bool isParam = find_variable(new_var.name) == nullptr && args_remain > 0 && inline_depth == 0;
++			if (add_or_merge_variable(new_var, isParam))
++				args_remain--;
++			break;
++		}
++		case S_LOCAL:
++		{  // Local variable or parameter (modern MSVC PDBs, location is in S_DEFRANGE_* records)
++			LOCALSYM *lvar_sym = reinterpret_cast<LOCALSYM *>(symbol);
++			char *lvar_name = reinterpret_cast<char *>(lvar_sym->name);
++			// fIsParam - but inside an inline site it is a parameter of the
++			// inlined callee, i.e. a local variable of this function.
++			bool isParam = (lvar_sym->flags & 1) && inline_depth == 0;
++			PDBLocalVariable new_var =
++			{  // Fill local variable structure
++			        lvar_name, PDBLVLOC_UNKNOWN, cur_block, 0, 0,
++			                lvar_sym->typind, types->get_type_by_index(lvar_sym->typind), };
++			// The same variable may be described several times (one S_LOCAL per
++			// live range, an S_REGREL32 of the same parameter): one variable,
++			// the S_DEFRANGE_* records after each S_LOCAL refine its location.
++			if (add_or_merge_variable(new_var, isParam) && isParam)
++				args_remain--;
++			pending_is_arg = false;
++			pending_index = -1;
++			for (std::size_t i = 0; i < arguments.size(); ++i)
++				if (strcmp(arguments[i].name, lvar_name) == 0)
++				{
++					pending_is_arg = true;
++					pending_index = int(i);
++				}
++			if (pending_index < 0)
++				for (std::size_t i = 0; i < loc_variables.size(); ++i)
++					if (strcmp(loc_variables[i].name, lvar_name) == 0)
++						pending_index = int(i);
++			break;
++		}
++		case S_DEFRANGE_REGISTER:
++		{  // Pending S_LOCAL lives in a register (reg: WORD at +4)
++			if (auto* var = pending_variable())
++			{
++				PDBLocalVariable loc = *var;
++				loc.location = PDBLVLOC_REGISTER;
++				loc.register_num = readField<PDB_WORD>(symbol, 4);
++				loc.offset = 0;
++				add_or_merge_variable(loc, pending_is_arg);
++			}
++			break;
++		}
++		case S_DEFRANGE_FRAMEPOINTER_REL:
++		case S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE:
++		{  // Pending S_LOCAL lives at frame pointer + offset (LONG at +4)
++			auto* var = pending_variable();
++			int base = frame_base_register(pending_is_arg);
++			if (var && base >= 0)
++			{
++				PDBLocalVariable loc = *var;
++				set_frame_relative_location(loc, pending_is_arg, base, readField<PDB_LONG>(symbol, 4));
++				add_or_merge_variable(loc, pending_is_arg);
++			}
++			break;
++		}
++		case S_DEFRANGE_REGISTER_REL:
++		{  // Pending S_LOCAL lives at register + offset (WORD reg at +4, LONG offset at +8)
++			if (auto* var = pending_variable())
++			{
++				PDBLocalVariable loc = *var;
++				set_frame_relative_location(loc, pending_is_arg,
++						readField<PDB_WORD>(symbol, 4), readField<PDB_LONG>(symbol, 8));
++				add_or_merge_variable(loc, pending_is_arg);
++			}
++			break;
++		}
++		case S_DEFRANGE_SUBFIELD_REGISTER:
++		{  // Only a part of the variable: not a location of the whole.
++			break;
++		}
++		case S_INLINESITE:
++		case S_INLINESITE2:
++		{  // Code of an inlined function begins (ends with S_INLINESITE_END)
++			inline_depth++;
++			break;
++		}
++		case S_INLINESITE_END:
++		{
++			if (inline_depth > 0)
++				inline_depth--;
+ 			break;
+ 		}
+ 		case S_BPREL32:
+@@ -169,10 +414,11 @@ bool PDBFunction::parse_symbol(PDBGeneralSymbol *symbol, PDBTypes *types, PDBSym
+ 			{  // Fill local variable structure
+ 			        reinterpret_cast<char *>(lvar_sym->name), PDBLVLOC_BPREL32, cur_block, lvar_sym->off, 0,
+ 			                lvar_sym->typind, types->get_type_by_index(lvar_sym->typind), };
+-			if ((args_remain--) > 0)
+-				arguments.push_back(new_var);  // variable is function argument
+-			else
+-				loc_variables.push_back(new_var);  // variable is local variable
++			if (!is_x64)
++				set_frame_relative_location(new_var, false, CV_REG_EBP, lvar_sym->off);
++			bool isParam = find_variable(new_var.name) == nullptr && args_remain > 0 && inline_depth == 0;
++			if (add_or_merge_variable(new_var, isParam))
++				args_remain--;
+ 			break;
+ 		}
+ 		case S_BLOCK32:
+@@ -190,10 +436,9 @@ bool PDBFunction::parse_symbol(PDBGeneralSymbol *symbol, PDBTypes *types, PDBSym
+ 			{  // Fill local variable structure
+ 			        reinterpret_cast<char *>(lvar_sym->name), PDBLVLOC_REGISTER, cur_block, 0, lvar_sym->reg,
+ 			                lvar_sym->typind, types->get_type_by_index(lvar_sym->typind), };
+-			if ((args_remain--) > 0)
+-				arguments.push_back(new_var);  // variable is function argument
+-			else
+-				loc_variables.push_back(new_var);  // variable is local variable
++			bool isParam = find_variable(new_var.name) == nullptr && args_remain > 0 && inline_depth == 0;
++			if (add_or_merge_variable(new_var, isParam))
++				args_remain--;
+ 			break;
+ 		}
+ 			//case S_GDATA32:
+@@ -306,6 +551,14 @@ void PDBSymbols::parse_symbols(void)
+ 				break;  // Determine the end of symbol list
+ 			switch (symbol->type)
+ 			{
++				case S_UDT:
++				{  // Typedef name (HWND, LPARAM, ...)
++					UDTSYM *udt = reinterpret_cast<UDTSYM *>(symbol);
++					PDBTypeDef *type = types->get_type_by_index(udt->typind);
++					if (type != nullptr)
++						types->typedefs_byname[std::string(reinterpret_cast<char *>(udt->name))] = type;
++					break;
++				}
+ 				case S_GPROC32:
+ 				case S_LPROC32:
+ 				{  // Symbol is function begin
+@@ -664,7 +917,7 @@ void PDBSymbols::dump_module_symbols(int index)
+ 			case 0x113e:  //0x113e
+ 			{
+ 				LOCALSYM *sym = reinterpret_cast<LOCALSYM *>(symbol);
+-				printf("(?)LOCAL %08x %04x %s\n", sym->unknown1, sym->unknown2, sym->name);
++				printf("(?)LOCAL %08x %04x %s\n", sym->typind, sym->flags, sym->name);
+ 				break;
+ 			}
+ 			case 0x1141:  //0x1141
+diff --git a/src/pdbparser/pdb_types.cpp b/src/pdbparser/pdb_types.cpp
+index bf10954..80a8880 100644
+--- a/src/pdbparser/pdb_types.cpp
++++ b/src/pdbparser/pdb_types.cpp
+@@ -142,6 +142,87 @@ void PDBTypeFieldList::parse(lfFieldList *record, int size, PDBTypeDefIndexMap &
+ 				subrecord_size = (name - reinterpret_cast<char *>(subrecord)) + strlen(name) + 1;
+ 				break;
+ 			}
++
++			// C++ class records. Before, any of them ended the field list, so
++			// classes (which start with base classes, vtable and methods) got
++			// no data members at all.
++			case LF_BCLASS:
++			case 0x151a:  // LF_BINTERFACE (same layout)
++			{  // Base class: WORD leaf, WORD attr, DWORD type, numeric offset
++				char * sub = reinterpret_cast<char *>(subrecord);
++				int value;
++				char * end_ptr = reinterpret_cast<char *>(RecordValue(
++				        reinterpret_cast<PDB_PBYTE>(sub + 8), reinterpret_cast<PDB_DWORD *>(&value)));
++				if (end_ptr == nullptr)
++				{
++					return;
++				}
++				new_field.field_type = PDBFIELD_BASECLASS;
++				new_field.Member.type_index = *reinterpret_cast<PDB_DWORD *>(sub + 4);
++				new_field.Member.type_def = types[new_field.Member.type_index];
++				new_field.Member.offset = value;
++				new_field.Member.name = const_cast<char *>("");
++				fields.push_back(new_field);
++				subrecord_size = end_ptr - sub;
++				break;
++			}
++			case LF_VBCLASS:
++			case LF_IVBCLASS:
++			{  // Virtual base: WORD leaf, WORD attr, DWORD type, DWORD vbptr type,
++			   // numeric vbptr offset, numeric vbtable index (no fixed offset)
++				char * sub = reinterpret_cast<char *>(subrecord);
++				int value;
++				PDB_PBYTE p = RecordValue(reinterpret_cast<PDB_PBYTE>(sub + 12), reinterpret_cast<PDB_DWORD *>(&value));
++				p = p ? RecordValue(p, reinterpret_cast<PDB_DWORD *>(&value)) : nullptr;
++				if (p == nullptr)
++				{
++					return;
++				}
++				subrecord_size = reinterpret_cast<char *>(p) - sub;
++				break;
++			}
++			case LF_INDEX:
++			{  // Continuation of a long field list: WORD leaf, WORD pad, DWORD type
++				PDB_DWORD index = *reinterpret_cast<PDB_DWORD *>(reinterpret_cast<char *>(subrecord) + 4);
++				auto it = types.find(index);
++				if (it != types.end() && it->second && it->second->type_class == PDBTYPE_FIELDLIST)
++				{
++					auto* cont = static_cast<PDBTypeFieldList *>(it->second);
++					fields.insert(fields.end(), cont->fields.begin(), cont->fields.end());
++				}
++				subrecord_size = 8;
++				break;
++			}
++			case LF_VFUNCTAB:
++			case LF_FRIENDCLS:
++			{  // WORD leaf, WORD pad, DWORD type
++				subrecord_size = 8;
++				break;
++			}
++			case LF_VFUNCOFF:
++			{  // WORD leaf, WORD pad, DWORD type, DWORD offset
++				subrecord_size = 12;
++				break;
++			}
++			case LF_STMEMBER:
++			case LF_METHOD:
++			case LF_FRIENDFCN:
++			case LF_NESTTYPEEX:
++			case LF_MEMBERMODIFY:
++			{  // WORD leaf, WORD attr/count/pad, DWORD type/list, name
++				char * sub = reinterpret_cast<char *>(subrecord);
++				subrecord_size = 8 + strlen(sub + 8) + 1;
++				break;
++			}
++			case LF_ONEMETHOD:
++			{  // WORD leaf, WORD attr, DWORD type, [DWORD vbaseoff], name
++				char * sub = reinterpret_cast<char *>(subrecord);
++				PDB_WORD attr = *reinterpret_cast<PDB_WORD *>(sub + 2);
++				unsigned mprop = (attr >> 2) & 7;  // CV_MTintro = 4, CV_MTpureintro = 6
++				int nameOff = (mprop == 4 || mprop == 6) ? 12 : 8;
++				subrecord_size = nameOff + strlen(sub + nameOff) + 1;
++				break;
++			}
+ 			default:
+ 				end = true;
+ 				break;
+@@ -490,6 +571,8 @@ void PDBTypeStruct::parse(lfStructure *record, int, PDBTypeDefIndexMap &types)
+ 		{  // Copy pointers to struct members from field list
+ 			if (fieldlist->fields[i].field_type == PDBFIELD_MEMBER)
+ 				struct_members.push_back(&fieldlist->fields[i].Member);  // Get struct member
++			else if (fieldlist->fields[i].field_type == PDBFIELD_BASECLASS)
++				struct_bases.push_back(&fieldlist->fields[i].Member);  // Base class
+ 		}
+ 	}
+ 
+@@ -622,7 +705,7 @@ std::string PDBTypeUnion::to_llvm(void)
+ //
+ // =================================================================
+ 
+-void PDBTypeClass::parse(lfClass *record, int, PDBTypeDefIndexMap &)
++void PDBTypeClass::parse(lfClass *record, int, PDBTypeDefIndexMap &types)
+ {
+ 	// Copy member count
+ 	class_count = record->count;
+@@ -632,6 +715,19 @@ void PDBTypeClass::parse(lfClass *record, int, PDBTypeDefIndexMap &)
+ 	name = reinterpret_cast<char *>(RecordValue(record->data, reinterpret_cast<PDB_DWORD *>(&value)));
+ 	size_bytes = value;
+ 	class_name = name;
++	// Data members and base classes from the field list (as for structures).
++	if (record->field > 0 && types[record->field] != nullptr
++			&& types[record->field]->type_class == PDBTYPE_FIELDLIST)
++	{
++		auto* fieldlist = static_cast<PDBTypeFieldList *>(types[record->field]);
++		for (auto& f : fieldlist->fields)
++		{
++			if (f.field_type == PDBFIELD_MEMBER)
++				class_members.push_back(&f.Member);
++			else if (f.field_type == PDBFIELD_BASECLASS)
++				class_bases.push_back(&f.Member);
++		}
++	}
+ }
+ 
+ void PDBTypeClass::dump(bool nested)
+diff --git a/src/retdec-decompiler/CMakeLists.txt b/src/retdec-decompiler/CMakeLists.txt
+index 85ff338..647b2ab 100644
+--- a/src/retdec-decompiler/CMakeLists.txt
++++ b/src/retdec-decompiler/CMakeLists.txt
+@@ -3,6 +3,11 @@ add_executable(retdec-decompiler
+ retdec-decompiler.cpp
+ )
+ 
++# UTF-8 code page manifest: non-ASCII paths (install dir, input, PDB) work.
++if(MSVC)
++	target_sources(retdec-decompiler PRIVATE retdec-decompiler.manifest)
++endif()
++
+ target_compile_features(retdec-decompiler PUBLIC cxx_std_17)
+ 
+ target_link_libraries(retdec-decompiler
+diff --git a/src/retdec-decompiler/retdec-decompiler.cpp b/src/retdec-decompiler/retdec-decompiler.cpp
+index d8099ea..f00bc56 100644
+--- a/src/retdec-decompiler/retdec-decompiler.cpp
++++ b/src/retdec-decompiler/retdec-decompiler.cpp
+@@ -77,6 +77,11 @@ class ProgramOptions
+ 		bool cleanup = false;
+ 		std::set<std::string> toClean;
+ 
++		/// Do not generate the .dsm disassembly listing (it covers the whole
++		/// input incl. data sections - seconds on big files - and callers
++		/// that only want the C output do not use it).
++		bool noDsm = false;
++
+ 	public:
+ 		ProgramOptions(
+ 				int argc,
+@@ -383,6 +388,10 @@ void ProgramOptions::loadOption(std::list<std::string>::iterator& i)
+ 	{
+ 		cleanup = true;
+ 	}
++	else if (isParam(i, "", "--no-dsm"))
++	{
++		noDsm = true;
++	}
+ 	else if (isParam(i, "", "--config"))
+ 	{
+ 		getParamOrDie(i);
+@@ -537,7 +546,9 @@ void ProgramOptions::loadOption(std::list<std::string>::iterator& i)
+ void ProgramOptions::afterLoad()
+ {
+ 	auto in = params.getInputFile();
+-	if (params.getOutputAsmFile().empty())
++	if (noDsm)
++		params.setOutputAsmFile("");  // DsmWriter skips an empty path
++	else if (params.getOutputAsmFile().empty())
+ 		params.setOutputAsmFile(in + ".dsm");
+ 	if (params.getOutputBitcodeFile().empty())
+ 		params.setOutputBitcodeFile(in + ".bc");
+@@ -554,6 +565,14 @@ void ProgramOptions::afterLoad()
+ 	}
+ 	if (params.getOutputUnpackedFile().empty())
+ 		params.setOutputUnpackedFile(in + "-unpacked");
++	if (cleanup)
++	{
++		// Intermediate outputs are only for inspection (nothing reads them
++		// back): with --cleanup they are not written at all.
++		params.setOutputBitcodeFile("");
++		params.setOutputLlvmirFile("");
++		params.setOutputConfigFile("");
++	}
+ 	if (arExtractPath.empty())
+ 		arExtractPath = in + "-extracted";
+ 
+@@ -622,7 +641,8 @@ General arguments:
+ 	[-m|--mode MODE] Force the type of decompilation mode [bin|raw] (default: bin).
+ 	[-p|--pdb FILE] File with PDB debug information.
+ 	[-k|--keep-unreachable-funcs] Keep functions that are unreachable from the main function.
+-	[--cleanup] Removes temporary files created during the decompilation.
++	[--cleanup] Removes temporary files created during the decompilation and does not write intermediate outputs (.ll, .bc, .config.json).
++	[--no-dsm] Do not generate the disassembly listing (.dsm). Faster on big files.
+ 	[--config] Specify JSON decompilation configuration file.
+ 	[--disable-static-code-detection] Prevents detection of statically linked code.
+ Selective decompilation arguments:
+diff --git a/src/retdec-decompiler/retdec-decompiler.manifest b/src/retdec-decompiler/retdec-decompiler.manifest
+new file mode 100644
+index 0000000..11e7e70
+--- /dev/null
++++ b/src/retdec-decompiler/retdec-decompiler.manifest
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<!-- Run with UTF-8 as the ANSI code page (Windows 10 1903+), so narrow-string
++     paths from argv, config files and the CRT can hold any Unicode name. -->
++<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
++  <application xmlns="urn:schemas-microsoft-com:asm.v3">
++    <windowsSettings>
++      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
++    </windowsSettings>
++  </application>
++</assembly>
+diff --git a/src/utils/binary_path.cpp b/src/utils/binary_path.cpp
+index 788c169..4ae1364 100644
+--- a/src/utils/binary_path.cpp
++++ b/src/utils/binary_path.cpp
+@@ -52,7 +52,9 @@ fs::path getThisBinaryPath()
+ 	std::size_t dirPathSize = 0;
+ 	std::string path = getStringThisBinaryPath(dirPathSize);
+ 
+-	return path;
++	// whereami returns UTF-8; a plain std::string would be read in the ANSI
++	// code page on Windows and break non-ASCII install paths.
++	return fs::u8path(path);
+ }
+ 
+ /**
+@@ -70,7 +72,7 @@ fs::path getThisBinaryDirectoryPath()
+ 		path.erase(dirPathSize + 1);
+ 	}
+ 
+-	return path;
++	return fs::u8path(path);
+ }
+ 
+ } // namespace utils
