@@ -18,7 +18,8 @@
 
   <!-- Свежие dbghelp.dll + symsrv.dll нужны для SymFindFileInPathW (скачивания PDB
        с msdl). Системные версии в System32 часто без symsrv и качание не работает.
-       Содержимое KD/ копируется рядом с EXE, .NET loader подхватит их первыми. -->
+       Содержимое KD/ копируется рядом с EXE, .NET loader подхватит их первыми.
+       dbgcore.dll (минидампы) dbghelp берёт из System32 — она есть в каждой Windows. -->
   <ItemGroup>
     <Content Include="..\..\KD\dbghelp.dll" Link="dbghelp.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -26,13 +27,7 @@
     <Content Include="..\..\KD\symsrv.dll" Link="symsrv.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <Content Include="..\..\KD\dbgcore.dll" Link="dbgcore.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
     <Content Include="..\..\KD\srcsrv.dll" Link="srcsrv.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="..\..\KD\DbgModel.dll" Link="DbgModel.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>

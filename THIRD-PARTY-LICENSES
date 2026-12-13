@@ -31,21 +31,21 @@ NuGet Packages
 Windows Debugging Tools (KD/)
 -----------------------------
 
-The following files are redistributable components from the
-Windows SDK / Debugging Tools for Windows:
+KernelFlirt ships only the following files from the Windows SDK /
+Debugging Tools for Windows, which Microsoft lists as redistributable
+(DbgHelp and the symbol/source server):
 
-  - kd.exe
-  - dbgeng.dll
   - dbghelp.dll
-  - dbgcore.dll
-  - DbgModel.dll
-  - srcsrv.dll
   - symsrv.dll
+  - srcsrv.dll
+
+dbgcore.dll is not shipped: dbghelp loads it from System32, where it is
+part of every Windows installation. kd.exe, dbgeng.dll and DbgModel.dll
+are not shipped either.
 
 License: Proprietary (Microsoft)
 Subject to the Microsoft Software License Terms for Windows SDK.
 These files are NOT covered by the MIT license of this project.
-They are redistributable components per the Windows SDK license terms.
 https://developer.microsoft.com/en-us/windows/downloads/windows-sdk/
 
 

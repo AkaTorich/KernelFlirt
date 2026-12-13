@@ -1,5 +1,32 @@
 # Changelog
 
+## v2.4.2 — 2026-12-13
+
+Licensing and packaging release. No changes to the debugger, the driver or the decompiler output.
+
+### RetDec decompiler (`retdec\`)
+
+- **License texts now ship with the decompiler.** `retdec\LICENSE`, `retdec\LICENSE-PELIB` and
+  `retdec\LICENSE-THIRD-PARTY` are copied next to `retdec-decompiler.exe`.
+- `THIRD-PARTY-LICENSES` states that KernelFlirt ships a modified RetDec built from `retdec-src\`
+  (avast/retdec commit 8be53bbd); the changes are described in `retdec-src\KERNELFLIRT.md`.
+- Removed `libcrypto-3-x64.dll` (OpenSSL). It was left over from the old RetDec build; the current
+  `retdec-decompiler.exe` does not use it.
+
+### Symbol engine (`KD\`)
+
+- KernelFlirt now ships only the Debugging Tools files Microsoft lists as redistributable:
+  `dbghelp.dll`, `symsrv.dll`, `srcsrv.dll`.
+- `dbgcore.dll` is no longer bundled: dbghelp loads it from System32, where it is part of every Windows.
+- `DbgModel.dll` is no longer bundled: only `dbgeng.dll` uses it, and KernelFlirt does not ship `dbgeng.dll`.
+- Checked: PDB download from msdl.microsoft.com and symbol lookup (`kernelbase!CreateFileW`) work with
+  only these three files; the minidump export of dbghelp resolves through the system `dbgcore.dll`.
+
+### Build
+
+- The GitHub build no longer runs on every push to `main`: only on a version tag (`v*`, which also
+  publishes the release) or when started by hand.
+
 ## v2.4.1 — 2026-11-07
 
 Bug-fix release: a full review of every component. No new features, no protocol changes —
