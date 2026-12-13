@@ -58,6 +58,11 @@ License: MIT
 URL: https://github.com/avast/retdec
 Copyright (c) 2017 Avast Software
 
+KernelFlirt ships a modified RetDec built from retdec-src/ (avast/retdec
+commit 8be53bbd); the changes are described in retdec-src/KERNELFLIRT.md.
+Full license texts travel with the decompiler: retdec/LICENSE,
+retdec/LICENSE-PELIB and retdec/LICENSE-THIRD-PARTY.
+
 RetDec bundles the following third-party components:
 
   a) Capstone Engine
